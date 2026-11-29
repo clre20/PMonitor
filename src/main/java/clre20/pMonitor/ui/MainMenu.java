@@ -27,6 +27,38 @@ public final class MainMenu extends Menu {
 
     private static final int PAGE_SIZE = 45;
 
+    /**
+     * 離線玩家清單快取。getOfflinePlayers() 的 getName／getLastSeen 會逐一讀 playerdata 檔，
+     * 幾百位玩家要讀將近 1 秒，所以只在背景執行緒讀，每 10 分鐘最多一次。
+     */
+    private static volatile List<Entry> offlineCache = List.of();
+    private static volatile long offlineBuilt;
+    private static final java.util.concurrent.atomic.AtomicBoolean OFFLINE_LOADING = new java.util.concurrent.atomic.AtomicBoolean();
+    private static final long OFFLINE_TTL_MS = 10 * 60 * 1000L;
+
+    private static void refreshOfflineAsync(PMonitor plugin) {
+        if (System.currentTimeMillis() - offlineBuilt < OFFLINE_TTL_MS || !OFFLINE_LOADING.compareAndSet(false, true)) {
+            return;
+        }
+        Bukkit.getScheduler().runTaskAsynchronously(plugin, () -> {
+            try {
+                List<Entry> out = new ArrayList<>();
+                for (OfflinePlayer op : Bukkit.getOfflinePlayers()) {
+                    String name = op.getName();
+                    if (name != null) {
+                        out.add(new Entry(op.getUniqueId(), name, false, op.getLastSeen()));
+                    }
+                }
+                offlineCache = List.copyOf(out);
+                offlineBuilt = System.currentTimeMillis();
+            } catch (Throwable ignored) {
+                // 讀取失敗就沿用舊清單，下次開介面再試
+            } finally {
+                OFFLINE_LOADING.set(false);
+            }
+        });
+    }
+
     private int page;
     private Filter filter = Filter.ALL;
     private String search;
@@ -39,10 +71,9 @@ public final class MainMenu extends Menu {
 
     private void rebuild() {
         Map<UUID, Entry> map = new HashMap<>();
-        for (OfflinePlayer op : Bukkit.getOfflinePlayers()) {
-            if (op.getName() != null) {
-                map.put(op.getUniqueId(), new Entry(op.getUniqueId(), op.getName(), false, op.getLastSeen()));
-            }
+        refreshOfflineAsync(this.plugin);
+        for (Entry e : offlineCache) {
+            map.put(e.uuid(), e);
         }
         for (PlayerDataStore.Entry e : this.plugin.playerData().all()) {
             Entry old = map.get(e.uuid);
