@@ -438,7 +438,7 @@ public final class PacketFields {
                 try {
                     codec = this.vecDeltaCodec.getDeclaredConstructor().newInstance();
                 } catch (ReflectiveOperationException e) {
-                    throw new NmsException("無法建立 VecDeltaCodec");
+                    throw new NmsException(clre20.pMonitor.config.ConsoleText.t("nms-vec-codec"));
                 }
                 Ref.write(codec, "base", Ref.construct(this.vec3Ctor, pos[0], pos[1], pos[2]));
                 Object path = this.deltaDecode.call(this.moveDelta.get(pk), codec);
@@ -651,7 +651,7 @@ public final class PacketFields {
         try {
             return m.invoke(target, args);
         } catch (ReflectiveOperationException e) {
-            throw new NmsException("呼叫失敗：" + Ref.rootMessage(e));
+            throw new NmsException(clre20.pMonitor.config.ConsoleText.t("nms-call-failed-short", "reason", Ref.rootMessage(e)));
         }
     }
 }

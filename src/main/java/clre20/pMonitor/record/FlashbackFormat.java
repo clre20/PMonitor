@@ -66,7 +66,7 @@ public final class FlashbackFormat {
             }
             position += 7;
             if (position >= 32) {
-                throw new IllegalStateException("VarInt 太長");
+                throw new IllegalStateException(clre20.pMonitor.config.ConsoleText.t("rec-varint-too-long"));
             }
         }
     }

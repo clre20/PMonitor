@@ -176,7 +176,7 @@ public final class Recorder {
                     ps.chunks.add(item);
                 }
             } catch (Throwable t) {
-                this.logger.log(Level.FINE, "產生快照區塊失敗", t);
+                this.logger.log(Level.FINE, clre20.pMonitor.config.ConsoleText.t("rec-snapshot-failed"), t);
             }
             ps.next++;
             done++;
@@ -265,7 +265,7 @@ public final class Recorder {
             }
         } catch (Throwable t) {
             // 單一封包編碼失敗不影響錄製
-            this.logger.log(Level.FINE, "無法記錄封包 " + c.getSimpleName(), t);
+            this.logger.log(Level.FINE, clre20.pMonitor.config.ConsoleText.t("rec-packet-failed", "packet", c.getSimpleName()), t);
         }
     }
 
@@ -300,7 +300,7 @@ public final class Recorder {
             writeLocal(player);
             writePositions(player);
         } catch (Throwable t) {
-            this.logger.log(Level.FINE, "記錄玩家動作時發生錯誤", t);
+            this.logger.log(Level.FINE, clre20.pMonitor.config.ConsoleText.t("rec-action-failed"), t);
         }
         flushSynthesized();
         submit(this.writer::nextTick);
@@ -463,7 +463,7 @@ public final class Recorder {
         try {
             this.synthesized.add(this.nms.blockBreakEffect(block));
         } catch (Throwable t) {
-            this.logger.log(Level.FINE, "無法記錄破壞方塊效果", t);
+            this.logger.log(Level.FINE, clre20.pMonitor.config.ConsoleText.t("rec-break-failed"), t);
         }
     }
 
@@ -475,7 +475,7 @@ public final class Recorder {
         try {
             this.synthesized.add(this.nms.blockPlaceSound(block, ThreadLocalRandom.current().nextLong()));
         } catch (Throwable t) {
-            this.logger.log(Level.FINE, "無法記錄放置方塊音效", t);
+            this.logger.log(Level.FINE, clre20.pMonitor.config.ConsoleText.t("rec-place-failed"), t);
         }
     }
 

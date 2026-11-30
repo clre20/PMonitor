@@ -160,7 +160,7 @@ public final class ClientState {
         PacketFields f = nms.fields;
         if (c == p.login) {
             if (Boolean.getBoolean("pmonitor.debug.snapshot")) {
-                this.logger.info("[debug] login 封包 state=" + System.identityHashCode(this) + " uuid=" + this.uuid);
+                this.logger.info(clre20.pMonitor.config.ConsoleText.t("debug-login", "state", System.identityHashCode(this), "uuid", this.uuid));
             }
             this.loginPacket = pk;
             this.selfId = f.loginPlayerId(pk);
@@ -172,7 +172,7 @@ public final class ClientState {
             this.spawnInfo = f.respawnSpawnInfo(pk);
             String dim = nms.resourceKeyId(f.spawnInfoDimension(this.spawnInfo));
             if (Boolean.getBoolean("pmonitor.debug.snapshot")) {
-                this.logger.info("[debug] respawn 封包 " + this.dimension + " -> " + dim + " state=" + System.identityHashCode(this) + " chunks=" + this.chunks.size());
+                this.logger.info(clre20.pMonitor.config.ConsoleText.t("debug-respawn", "from", this.dimension, "to", dim, "state", System.identityHashCode(this), "chunks", this.chunks.size()));
             }
             if (!dim.equals(this.dimension)) {
                 this.chunks.clear();

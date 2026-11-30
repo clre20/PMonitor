@@ -56,6 +56,7 @@ public final class PMonitor extends JavaPlugin implements Listener {
 
     @Override
     public void onEnable() {
+        clre20.pMonitor.config.ConsoleText.init(this);
         Log.init(this);
         loadConfigs();
 
@@ -163,7 +164,9 @@ public final class PMonitor extends JavaPlugin implements Listener {
 
     public void loadConfigs() {
         this.config = new PluginConfig(ConfigFiles.load(this, "config.yml"));
-        this.messages = new Messages(ConfigFiles.load(this, "messages.yml"), this.config.prefix);
+        org.bukkit.configuration.file.YamlConfiguration loadedMessages = ConfigFiles.load(this, "messages.yml");
+        clre20.pMonitor.config.ConsoleText.bind(loadedMessages);
+        this.messages = new Messages(loadedMessages, this.config.prefix);
     }
 
     /** /cpm reload */

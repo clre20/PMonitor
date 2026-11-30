@@ -44,7 +44,7 @@ public final class ConfigFiles {
         try {
             current.load(file);
         } catch (IOException | InvalidConfigurationException e) {
-            plugin.getLogger().severe(name + " 格式錯誤，暫時使用預設值：" + e.getMessage());
+            plugin.getLogger().severe(clre20.pMonitor.config.ConsoleText.t("yaml-broken", "file", name, "reason", e.getMessage()));
             return defaults;
         }
 
@@ -78,10 +78,10 @@ public final class ConfigFiles {
                     }
                 }
                 merged.save(file);
-                plugin.getLogger().info(name + (missing > 0 ? "：已補上 " + missing + " 個缺少的項目" : "：已更新到新版格式") + "（舊檔備份為 " + name + ".bak）");
+                plugin.getLogger().info(missing > 0 ? clre20.pMonitor.config.ConsoleText.t("yaml-filled", "file", name, "count", missing) : clre20.pMonitor.config.ConsoleText.t("yaml-upgraded", "file", name));
                 current = merged;
             } catch (IOException e) {
-                plugin.getLogger().warning("更新 " + name + " 失敗：" + e.getMessage());
+                plugin.getLogger().warning(clre20.pMonitor.config.ConsoleText.t("yaml-update-failed", "file", name, "reason", e.getMessage()));
             }
         }
         current.setDefaults(defaults);
@@ -119,7 +119,7 @@ public final class ConfigFiles {
                 yaml.load(new InputStreamReader(in, StandardCharsets.UTF_8));
             }
         } catch (IOException | InvalidConfigurationException e) {
-            plugin.getLogger().severe("讀取內建 " + name + " 失敗：" + e.getMessage());
+            plugin.getLogger().severe(clre20.pMonitor.config.ConsoleText.t("yaml-builtin-unreadable", "file", name, "reason", e.getMessage()));
         }
         return yaml;
     }

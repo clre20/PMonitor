@@ -110,9 +110,9 @@ final class SnapshotBuilder {
             selfStatus = state.selfStatusPackets();
             maps = state.mapPackets();
             if (DEBUG) {
-                java.util.logging.Logger.getLogger("PMonitor").info("[debug] 快照 " + player.getName() + "：late=" + late
-                    + " chunks=" + chunkKeys.length + " entities=" + entities.size() + " login=" + (login != null)
-                    + " dim=" + state.dimension() + " playing=" + state.isPlaying() + " state=" + System.identityHashCode(state));
+                java.util.logging.Logger.getLogger("PMonitor").info(clre20.pMonitor.config.ConsoleText.t("debug-snapshot", "player", player.getName(), "late", late,
+                    "chunks", chunkKeys.length, "entities", entities.size(), "login", login != null,
+                    "dim", state.dimension(), "playing", state.isPlaying(), "state", System.identityHashCode(state)));
             }
             // 快照內容的擷取點：從這裡開始的封包都交給錄製器
             underLock.run();

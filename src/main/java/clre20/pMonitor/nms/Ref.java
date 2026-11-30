@@ -95,7 +95,7 @@ public final class Ref {
         try {
             return rawForName(name);
         } catch (ClassNotFoundException | LinkageError e) {
-            throw new NmsException("找不到類別 " + name);
+            throw new NmsException(clre20.pMonitor.config.ConsoleText.t("nms-no-class", "name", name));
         }
     }
 
@@ -115,7 +115,7 @@ public final class Ref {
                 return c;
             }
         }
-        throw new NmsException("找不到類別 " + String.join(" / ", names));
+        throw new NmsException(clre20.pMonitor.config.ConsoleText.t("nms-no-class", "name", String.join(" / ", names)));
     }
 
     // ---------------------------------------------------------------- 欄位
@@ -128,10 +128,10 @@ public final class Ref {
                 return f;
             } catch (NoSuchFieldException ignored) {
             } catch (RuntimeException e) {
-                throw new NmsException("無法存取欄位 " + owner.getName() + "." + name + "：" + e.getMessage());
+                throw new NmsException(clre20.pMonitor.config.ConsoleText.t("nms-field-access", "name", owner.getName() + "." + name, "reason", e.getMessage()));
             }
         }
-        throw new NmsException("找不到欄位 " + owner.getName() + "." + name);
+        throw new NmsException(clre20.pMonitor.config.ConsoleText.t("nms-no-field", "name", owner.getName() + "." + name));
     }
 
     public static Field fieldOrNull(Class<?> owner, String name) {
@@ -152,7 +152,7 @@ public final class Ref {
                 }
             }
         }
-        throw new NmsException("找不到型別為 " + type.getName() + " 的欄位於 " + owner.getName());
+        throw new NmsException(clre20.pMonitor.config.ConsoleText.t("nms-no-field-type", "type", type.getName(), "owner", owner.getName()));
     }
 
     public static Getter getter(Class<?> owner, String name) {
@@ -164,7 +164,7 @@ public final class Ref {
             }
             return new Getter(mh.asType(MethodType.methodType(Object.class, Object.class)), owner.getSimpleName() + "." + name);
         } catch (IllegalAccessException e) {
-            throw new NmsException("無法讀取欄位 " + owner.getName() + "." + name);
+            throw new NmsException(clre20.pMonitor.config.ConsoleText.t("nms-field-read", "name", owner.getName() + "." + name));
         }
     }
 
@@ -172,7 +172,7 @@ public final class Ref {
         try {
             return field(owner, name).get(null);
         } catch (IllegalAccessException e) {
-            throw new NmsException("無法讀取靜態欄位 " + owner.getName() + "." + name);
+            throw new NmsException(clre20.pMonitor.config.ConsoleText.t("nms-static-read", "name", owner.getName() + "." + name));
         }
     }
 
@@ -180,7 +180,7 @@ public final class Ref {
         try {
             return field(target.getClass(), name).get(target);
         } catch (IllegalAccessException e) {
-            throw new NmsException("無法讀取欄位 " + target.getClass().getName() + "." + name);
+            throw new NmsException(clre20.pMonitor.config.ConsoleText.t("nms-field-read", "name", target.getClass().getName() + "." + name));
         }
     }
 
@@ -188,7 +188,7 @@ public final class Ref {
         try {
             field(target.getClass(), name).set(target, value);
         } catch (IllegalAccessException e) {
-            throw new NmsException("無法寫入欄位 " + target.getClass().getName() + "." + name);
+            throw new NmsException(clre20.pMonitor.config.ConsoleText.t("nms-field-write", "name", target.getClass().getName() + "." + name));
         }
     }
 
@@ -202,7 +202,7 @@ public final class Ref {
                 return m;
             } catch (NoSuchMethodException ignored) {
             } catch (RuntimeException e) {
-                throw new NmsException("無法存取方法 " + owner.getName() + "." + name + "：" + e.getMessage());
+                throw new NmsException(clre20.pMonitor.config.ConsoleText.t("nms-method-access", "name", owner.getName() + "." + name, "reason", e.getMessage()));
             }
         }
         // 介面的 default 方法
@@ -214,7 +214,7 @@ public final class Ref {
             } catch (NoSuchMethodException ignored) {
             }
         }
-        throw new NmsException("找不到方法 " + owner.getName() + "." + name + "(" + params.length + " 個參數)");
+        throw new NmsException(clre20.pMonitor.config.ConsoleText.t("nms-no-method", "name", owner.getName() + "." + name, "count", params.length));
     }
 
     /** 依名稱與參數數量找方法（參數型別在不同版本會改名時使用）。 */
@@ -235,7 +235,7 @@ public final class Ref {
                 }
             }
         }
-        throw new NmsException("找不到方法 " + owner.getName() + "." + name + "(" + arity + " 個參數)");
+        throw new NmsException(clre20.pMonitor.config.ConsoleText.t("nms-no-method", "name", owner.getName() + "." + name, "count", arity));
     }
 
     public static Method methodOrNull(Class<?> owner, String name, Class<?>... params) {
@@ -257,7 +257,7 @@ public final class Ref {
             mh = mh.asType(MethodType.genericMethodType(count));
             return new Invoker(mh.asSpreader(Object[].class, count - 1), m.getDeclaringClass().getSimpleName() + "." + m.getName());
         } catch (IllegalAccessException e) {
-            throw new NmsException("無法呼叫方法 " + m);
+            throw new NmsException(clre20.pMonitor.config.ConsoleText.t("nms-method-call", "method", m));
         }
     }
 
@@ -289,7 +289,7 @@ public final class Ref {
             System.arraycopy(params, 0, p, 1, params.length);
             return new Fast(mh.asType(MethodType.methodType(ret, p)), owner + "." + name);
         } catch (IllegalAccessException e) {
-            throw new NmsException("無法呼叫方法 " + m);
+            throw new NmsException(clre20.pMonitor.config.ConsoleText.t("nms-method-call", "method", m));
         }
     }
 
@@ -297,7 +297,7 @@ public final class Ref {
         try {
             return method(target.getClass(), name).invoke(target);
         } catch (ReflectiveOperationException e) {
-            throw new NmsException("呼叫 " + target.getClass().getName() + "." + name + " 失敗：" + rootMessage(e));
+            throw new NmsException(clre20.pMonitor.config.ConsoleText.t("nms-call-failed", "name", target.getClass().getName() + "." + name, "reason", rootMessage(e)));
         }
     }
 
@@ -305,7 +305,7 @@ public final class Ref {
         try {
             return method(owner, name, types).invoke(null, args);
         } catch (ReflectiveOperationException e) {
-            throw new NmsException("呼叫 " + owner.getName() + "." + name + " 失敗：" + rootMessage(e));
+            throw new NmsException(clre20.pMonitor.config.ConsoleText.t("nms-call-failed", "name", owner.getName() + "." + name, "reason", rootMessage(e)));
         }
     }
 
@@ -317,7 +317,7 @@ public final class Ref {
             c.setAccessible(true);
             return c;
         } catch (NoSuchMethodException e) {
-            throw new NmsException("找不到建構子 " + owner.getName() + "(" + params.length + " 個參數)");
+            throw new NmsException(clre20.pMonitor.config.ConsoleText.t("nms-no-constructor", "name", owner.getName(), "count", params.length));
         }
     }
 
@@ -333,7 +333,7 @@ public final class Ref {
         try {
             return c.newInstance(args);
         } catch (ReflectiveOperationException e) {
-            throw new NmsException("建立 " + c.getDeclaringClass().getSimpleName() + " 失敗：" + rootMessage(e));
+            throw new NmsException(clre20.pMonitor.config.ConsoleText.t("nms-create-failed", "name", c.getDeclaringClass().getSimpleName(), "reason", rootMessage(e)));
         }
     }
 
@@ -342,7 +342,7 @@ public final class Ref {
     public static Object component(Object record, String name) {
         RecordComponent[] comps = record.getClass().getRecordComponents();
         if (comps == null) {
-            throw new NmsException(record.getClass().getName() + " 不是 record");
+            throw new NmsException(clre20.pMonitor.config.ConsoleText.t("nms-not-record", "name", record.getClass().getName()));
         }
         for (RecordComponent rc : comps) {
             if (rc.getName().equals(name)) {
@@ -351,11 +351,11 @@ public final class Ref {
                     acc.setAccessible(true);
                     return acc.invoke(record);
                 } catch (ReflectiveOperationException e) {
-                    throw new NmsException("讀取 " + record.getClass().getSimpleName() + "." + name + " 失敗");
+                    throw new NmsException(clre20.pMonitor.config.ConsoleText.t("nms-record-read", "name", record.getClass().getSimpleName() + "." + name));
                 }
             }
         }
-        throw new NmsException(record.getClass().getName() + " 沒有欄位 " + name);
+        throw new NmsException(clre20.pMonitor.config.ConsoleText.t("nms-record-no-field", "name", record.getClass().getName(), "field", name));
     }
 
     public static boolean hasComponent(Class<?> recordClass, String name) {
@@ -375,7 +375,7 @@ public final class Ref {
     public static Object buildRecord(Class<?> recordClass, Map<String, Object> values) {
         RecordComponent[] comps = recordClass.getRecordComponents();
         if (comps == null) {
-            throw new NmsException(recordClass.getName() + " 不是 record");
+            throw new NmsException(clre20.pMonitor.config.ConsoleText.t("nms-not-record", "name", recordClass.getName()));
         }
         Class<?>[] types = new Class<?>[comps.length];
         Object[] args = new Object[comps.length];
@@ -447,7 +447,7 @@ public final class Ref {
             try {
                 return this.handle.invokeExact(target);
             } catch (Throwable t) {
-                throw new NmsException("讀取 " + this.name + " 失敗：" + rootMessage(t));
+                throw new NmsException(clre20.pMonitor.config.ConsoleText.t("nms-read-failed", "name", this.name, "reason", rootMessage(t)));
             }
         }
     }
@@ -458,7 +458,7 @@ public final class Ref {
             try {
                 return (double) this.handle.invokeExact(target);
             } catch (Throwable t) {
-                throw new NmsException("呼叫 " + this.name + " 失敗：" + rootMessage(t), t);
+                throw new NmsException(clre20.pMonitor.config.ConsoleText.t("nms-call-failed", "name", this.name, "reason", rootMessage(t)), t);
             }
         }
 
@@ -466,7 +466,7 @@ public final class Ref {
             try {
                 return (float) this.handle.invokeExact(target);
             } catch (Throwable t) {
-                throw new NmsException("呼叫 " + this.name + " 失敗：" + rootMessage(t), t);
+                throw new NmsException(clre20.pMonitor.config.ConsoleText.t("nms-call-failed", "name", this.name, "reason", rootMessage(t)), t);
             }
         }
 
@@ -474,7 +474,7 @@ public final class Ref {
             try {
                 return (boolean) this.handle.invokeExact(target);
             } catch (Throwable t) {
-                throw new NmsException("呼叫 " + this.name + " 失敗：" + rootMessage(t), t);
+                throw new NmsException(clre20.pMonitor.config.ConsoleText.t("nms-call-failed", "name", this.name, "reason", rootMessage(t)), t);
             }
         }
 
@@ -482,7 +482,7 @@ public final class Ref {
             try {
                 return (int) this.handle.invokeExact(target);
             } catch (Throwable t) {
-                throw new NmsException("呼叫 " + this.name + " 失敗：" + rootMessage(t), t);
+                throw new NmsException(clre20.pMonitor.config.ConsoleText.t("nms-call-failed", "name", this.name, "reason", rootMessage(t)), t);
             }
         }
 
@@ -490,7 +490,7 @@ public final class Ref {
             try {
                 this.handle.invokeExact(target, a, b);
             } catch (Throwable t) {
-                throw new NmsException("呼叫 " + this.name + " 失敗：" + rootMessage(t), t);
+                throw new NmsException(clre20.pMonitor.config.ConsoleText.t("nms-call-failed", "name", this.name, "reason", rootMessage(t)), t);
             }
         }
 
@@ -498,7 +498,7 @@ public final class Ref {
             try {
                 return (Object) this.handle.invokeExact(target, arg);
             } catch (Throwable t) {
-                throw new NmsException("呼叫 " + this.name + " 失敗：" + rootMessage(t), t);
+                throw new NmsException(clre20.pMonitor.config.ConsoleText.t("nms-call-failed", "name", this.name, "reason", rootMessage(t)), t);
             }
         }
     }
@@ -509,7 +509,7 @@ public final class Ref {
             try {
                 return this.handle.invoke(target, args);
             } catch (Throwable t) {
-                throw new NmsException("呼叫 " + this.name + " 失敗：" + rootMessage(t), t);
+                throw new NmsException(clre20.pMonitor.config.ConsoleText.t("nms-call-failed", "name", this.name, "reason", rootMessage(t)), t);
             }
         }
     }

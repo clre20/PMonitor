@@ -36,7 +36,7 @@ public final class TapManager {
     public void start() {
         if (Boolean.getBoolean("pmonitor.debug.lateJoin")) {
             // 測試用：模擬插件在玩家進服後才載入
-            this.logger.warning("pmonitor.debug.lateJoin 已開啟：不在連線建立時攔截");
+            this.logger.warning(clre20.pMonitor.config.ConsoleText.t("debug-late-join"));
             return;
         }
         try {

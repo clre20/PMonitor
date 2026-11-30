@@ -106,7 +106,7 @@ public final class FlashbackWriter {
 
     public void beginSegment() throws IOException {
         if (this.segment != null) {
-            throw new IllegalStateException("上一段尚未結束");
+            throw new IllegalStateException(clre20.pMonitor.config.ConsoleText.t("rec-chunk-open"));
         }
         this.segmentName = "c" + this.segments.size() + ".flashback";
         this.segment = FileChannel.open(this.dir.resolve(this.segmentName),
@@ -118,7 +118,7 @@ public final class FlashbackWriter {
 
     public void beginSnapshot() {
         if (this.inSnapshot) {
-            throw new IllegalStateException("快照已開始");
+            throw new IllegalStateException(clre20.pMonitor.config.ConsoleText.t("rec-snapshot-started"));
         }
         this.inSnapshot = true;
         this.snapshotSizePosition = this.segmentPosition + this.buf.writerIndex();
@@ -127,7 +127,7 @@ public final class FlashbackWriter {
 
     public void endSnapshot() throws IOException {
         if (!this.inSnapshot) {
-            throw new IllegalStateException("快照尚未開始");
+            throw new IllegalStateException(clre20.pMonitor.config.ConsoleText.t("rec-snapshot-not-started"));
         }
         this.inSnapshot = false;
         if (this.firstSnapshotBytes < 0) {
