@@ -4,7 +4,9 @@ PMonitor 在伺服器端錄下指定玩家收到的所有畫面資料，存成 [
 
 適合用來調查作弊、還原糾紛現場、錄製活動或宣傳影片。
 
-### 功能特色
+> **版本檢查提示**：若伺服器有安裝 [HttpHub](https://github.com/clre20/HttpHub)，本插件自動由 HttpHub 集中處理版本檢查與管理員登入通知，避免各插件自開連線與背景執行緒。
+
+## 功能特色
 
 **完整的回放**
 - 玩家動作、手持物品與裝備、挖掘裂痕、方塊變化、聊天、生物、盔甲座與名牌、天氣與時間、標題、王者血條、計分板、Tab 列表、藥水效果、地圖畫
@@ -38,6 +40,7 @@ PMonitor 在伺服器端錄下指定玩家收到的所有畫面資料，存成 [
 - 存檔、壓縮都在背景執行緒進行
 
 **相容性**
+- 已測試 ViaVersion/ViaBackwards、Geyser/Floodgate（基岩版玩家）、Velocity、Multiverse-Core、PacketEvents 與 Paper 反礦透
 - 不需要任何前置插件，下載功能需要另外安裝 [HttpHub](https://github.com/clre20/HttpHub)（所有插件共用一個 HTTP 端口）
 
 **其他**
@@ -45,7 +48,7 @@ PMonitor 在伺服器端錄下指定玩家收到的所有畫面資料，存成 [
 - 啟動時在背景檢查 GitHub 新版本，`/cpm version` 隨時查看；有新版時管理員登入 3 秒後收到提醒（只提示，不自動下載）
 - 所有訊息、介面文字、主控台文字都在 `messages.yml`；設定檔缺少的項目會在啟動與重載時自動補上，保留原本的值
 
-### 指令與權限
+## 指令與權限
 
 主指令 `/pmonitor`，縮寫 `/cpm`。所有權限預設只有 OP 擁有。
 
@@ -68,7 +71,7 @@ PMonitor 在伺服器端錄下指定玩家收到的所有畫面資料，存成 [
 | `pmonitor.status` | 同時接收錄製相關通知（開始失敗、自動分段等） |
 | `pmonitor.version` | 有新版本時，登入 3 秒後收到提醒 |
 
-### 使用方式
+## 使用方式
 
 **錄製一位玩家**
 1. 輸入 `/cpm`，點選玩家的頭顱
@@ -86,7 +89,7 @@ PMonitor 在伺服器端錄下指定玩家收到的所有畫面資料，存成 [
 4. 啟動遊戲 → 標題畫面的 Flashback 按鈕 → 選擇回放
 5. 自由飛行、調整速度、設定鏡頭關鍵幀，用 Flashback 的匯出功能輸出 mp4
 
-### 設定（config.yml）
+## 設定（config.yml）
 
 | 設定 | 預設 | 說明 |
 |---|---|---|
@@ -101,10 +104,13 @@ PMonitor 在伺服器端錄下指定玩家收到的所有畫面資料，存成 [
 | `download.link-expire-minutes` | `10` | 下載連結有效時間 |
 | `update-checker.check-on-startup` | `true` | 啟動時檢查更新 |
 | `update-checker.notify-on-join` | `true` | 有新版時提醒登入的管理員 |
+| `chat-input.timeout` | `60` | 聊天室輸入的等待秒數 |
+| `chat-input.cancel-word` | `取消` | 輸入這個字取消 |
+| `sounds.*` | | 介面音效開關與點擊、成功、失敗音效 |
 
 數值設 `0` 代表不限制。修改後執行 `/cpm reload`。
 
-### 需求與注意事項
+## 需求與注意事項
 
 - Paper 1.21.11（Java 21 以上）或 Paper 26.1～26.3（Java 25）
 - 回放檔需用與伺服器**相同 Minecraft 版本**的 Flashback 開啟
@@ -116,15 +122,16 @@ PMonitor 在伺服器端錄下指定玩家收到的所有畫面資料，存成 [
 
 ---
 
-## English
-
+# PMonitor
 PMonitor records, on the server side, everything a chosen player receives and saves it as a [Flashback](https://modrinth.com/mod/flashback) replay. The recorded player needs nothing installed and is not notified by default. Drop the file into Flashback on your own PC to watch from any angle with a free camera, play in slow motion, or export a video.
 
 Great for investigating cheaters, reconstructing disputes, and capturing events or trailers.
 
 > The in-game interface and messages are in Traditional Chinese. Every message can be translated in `messages.yml`.
 
-### Features
+> **Update Checker**: When [HttpHub](https://github.com/clre20/HttpHub) is installed, update checks and admin join notices are handled centrally by HttpHub, so each plugin doesn't open its own connections and background threads.
+
+## Features
 
 **Complete replays**
 - Player movement, held items and armor, block-breaking progress, block changes, chat, mobs, armor stands and name tags, weather and time, titles, boss bars, scoreboards, tab list, potion effects, maps
@@ -166,7 +173,7 @@ Great for investigating cheaters, reconstructing disputes, and capturing events 
 - Checks GitHub for new versions in the background on startup; `/cpm version` any time; admins get a reminder 3 seconds after joining when an update exists (notification only)
 - All messages, GUI text and console text live in `messages.yml`; missing config keys are filled in on startup and reload, keeping your values
 
-### Commands & Permissions
+## Commands & Permissions
 
 Main command `/pmonitor`, alias `/cpm`. All permissions default to OP only.
 
@@ -189,7 +196,7 @@ Main command `/pmonitor`, alias `/cpm`. All permissions default to OP only.
 | `pmonitor.status` | Also receive recording notifications (start failures, auto-split, etc.) |
 | `pmonitor.version` | Get an update reminder 3 seconds after joining |
 
-### How to use
+## How to use
 
 **Record a player**
 1. Run `/cpm` and click the player's head
@@ -207,7 +214,7 @@ Main command `/pmonitor`, alias `/cpm`. All permissions default to OP only.
 4. Launch the game → Flashback button on the title screen → pick the replay
 5. Fly around, change speed, set camera keyframes and export mp4 with Flashback
 
-### Configuration
+## Configuration
 
 | Key | Default | Description |
 |---|---|---|
@@ -222,10 +229,13 @@ Main command `/pmonitor`, alias `/cpm`. All permissions default to OP only.
 | `download.link-expire-minutes` | `10` | How long a download link stays valid |
 | `update-checker.check-on-startup` | `true` | Check for updates on startup |
 | `update-checker.notify-on-join` | `true` | Remind admins on join when an update exists |
+| `chat-input.timeout` | `60` | Seconds to wait for chat input |
+| `chat-input.cancel-word` | `取消` | Word that cancels chat input |
+| `sounds.*` | | GUI sounds on/off and the click, success and fail sounds |
 
 `0` means unlimited. Run `/cpm reload` after editing.
 
-### Requirements & notes
+## Requirements & notes
 
 - Paper 1.21.11 (Java 21+) or Paper 26.1–26.3 (Java 25)
 - Open replays with Flashback on the **same Minecraft version** as the server
@@ -234,43 +244,3 @@ Main command `/pmonitor`, alias `/cpm`. All permissions default to OP only.
 - If the server runs below 20 TPS, the replay is shorter than real time
 - Bedrock players appear with the default skin in replays
 - Flashback's free camera only jumps to the player on dimension changes; to keep the camera on the player through same-world teleports (e.g. RTP), press "Spectate" in Flashback's player list
----
-
-# PMonitor (English)
-
-PMonitor records all packet and visual data received by designated players directly on the server side, saving them as replay files compatible with [Flashback](https://modrinth.com/mod/flashback). Recorded players do not need any client-side mods and will not notice the recording. Admins can load the replay in Flashback on their own PC to investigate incidents, slow down playback, use free camera angles, or export video.
-
-> **Update Checker Notice**: When [HttpHub](https://github.com/clre20/HttpHub) is installed on the server, update checking and admin login alerts are handled centrally by HttpHub via virtual threads, eliminating redundant threads and network connections.
-
-## Features
-
-- **Complete Replay Recording**
-  - Player actions, held items, equipment, block breaks, chat, entities, armor stands, scoreboards, titles, BossBars, Tab list, and effects.
-  - Seamless recording across dimension switches, respawns, and Multiverse world teleports.
-  - Snapshots every 5 minutes for rapid seeking in Flashback.
-- **Flexible Triggering**
-  - Start recording online players instantly without reconnecting.
-  - Schedule offline players to record on their next join (single or recurring).
-  - Multiple players can be recorded simultaneously into separate files.
-- **Interactive Chest GUI (`/cpm`)**
-  - Search, filter, start/stop recording, inspect replays with length, size, and status.
-- **Safe Persistence & Storage Quotas**
-  - Files over 2 hours or 1 GB automatically split without interrupting recording.
-  - Graceful server shutdown waits for active replays to finish writing.
-  - Configurable soft/hard disk storage limits and automatic cleanup of recordings older than retention days (default 30 days).
-- **HttpHub Integration**
-  - Generates secure temporary download links (`/pmonitor/d/...`) via [HttpHub](https://github.com/clre20/HttpHub) without opening extra ports.
-
-## Requirements
-
-- Paper 26.3 (Stable) or higher (Java 25).
-- Optional: [HttpHub](https://github.com/clre20/HttpHub) for download links and centralized update checking.
-
-## Commands & Permissions
-
-| Command | Description | Permission | Default |
-|---|---|---|---|
-| `/cpm` | Open management GUI | `pmonitor.use` | OP |
-| `/cpm help` | Command help | `pmonitor.help` | OP |
-| `/cpm version` | Version and update check | `pmonitor.version` | OP |
-| `/cpm reload` | Reload configuration | `pmonitor.reload` | OP |
