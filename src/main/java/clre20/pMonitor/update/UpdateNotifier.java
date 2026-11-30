@@ -70,7 +70,9 @@ public final class UpdateNotifier implements Listener {
     @EventHandler(priority = EventPriority.MONITOR)
     public void onJoin(PlayerJoinEvent event) {
         Player player = event.getPlayer();
-        if (!this.plugin.config().updateNotifyOnJoin || !player.hasPermission(PERMISSION)) {
+        // 有 HttpHub 時由它統一提醒，避免重複；關閉檢查更新時也不提醒
+        if (!this.plugin.config().updateNotifyOnJoin || !player.hasPermission(PERMISSION)
+                || !this.plugin.config().updateCheckOnStartup || org.bukkit.Bukkit.getPluginManager().isPluginEnabled("HttpHub")) {
             return;
         }
         UUID id = player.getUniqueId();

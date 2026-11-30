@@ -129,7 +129,7 @@ public final class PMonitor extends JavaPlugin implements Listener {
         Bukkit.getScheduler().runTaskTimer(this, this.menus::refreshOpen, 20L, 20L);
 
         if (getServer().getPluginManager().isPluginEnabled("HttpHub") && clre20.httpHub.api.HttpHubAPI.isAvailable()) {
-            clre20.httpHub.api.HttpHubAPI.registerUpdateCheck(this, "clre20/PMonitor", getPluginMeta().getVersion(), "pmonitor.version", null);
+            if (config().updateCheckOnStartup) clre20.httpHub.api.HttpHubAPI.registerUpdateCheck(this, clre20.pMonitor.update.UpdateChecker.REPO, getPluginMeta().getVersion(), "pmonitor.version", null);
         } else {
             this.updateNotifier.checkOnStartup();
         }
