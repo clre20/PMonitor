@@ -4,42 +4,40 @@ import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.google.gson.JsonObject;
 import io.netty.buffer.ByteBuf;
-import io.netty.buffer.Unpooled;
+import it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap;
 
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.DataInputStream;
+import java.io.EOFException;
 import java.nio.ByteBuffer;
-import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
-import java.nio.file.StandardOpenOption;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
-import java.util.Arrays;
-import java.util.HashMap;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
-import java.util.concurrent.atomic.AtomicLong;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipFile;
 
 /**
- * 把動作寫成 Flashback 回放檔（工作資料夾形式，結束時再壓成 zip）。
+ * 把動作寫成 Flashback 回放檔（錄製中是工作資料夾，結束時組成 zip）。
  * <p>
- * 只能在錄製器的寫檔執行緒上使用。段落檔邊錄邊寫入磁碟，
- * metadata.json 在每段結束時更新，所以當機時最多只會遺失尚未寫入的最後幾秒，
- * 並由 {@link Recovery} 在下次啟動時修復。
+ * 只能在錄製器的寫檔工作裡使用。內容邊寫邊壓縮（{@link PackedFile}），定期同步到磁碟，
+ * 所以當機時最多只會遺失最後幾秒，並由 {@link Recovery} 在下次啟動時修復。
  */
 public final class FlashbackWriter {
 
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
-    private static final int FLUSH_THRESHOLD = 256 * 1024;
+    static final String CHUNK_DIR = "level_chunk_caches";
 
     private final Path dir;
-    private final ByteBuf buf = Unpooled.buffer(FLUSH_THRESHOLD * 2);
-    private final AtomicLong bytesWritten = new AtomicLong();
-    /** 第一個快照結束時已寫入的位元組數（-1 = 尚未完成）；分段判斷容量時扣掉這部分。 */
-    private volatile long firstSnapshotBytes = -1;
+    private final int level;
 
     // metadata
     private final UUID replayId = UUID.randomUUID();
@@ -49,30 +47,41 @@ public final class FlashbackWriter {
     private final int dataVersion;
     private final int protocolVersion;
     private final LinkedHashMap<String, Integer> segments = new LinkedHashMap<>();
+    /** 與前一段不連續（中間暫停過），連續播放時也要套用快照的段落。 */
+    private final java.util.Set<String> forced = new java.util.HashSet<>();
     private int totalTicks;
 
+    private final List<ZipAssembler.Entry> done = new ArrayList<>();
+    private volatile long doneRaw;
+    private volatile long donePacked;
+    /** 第一個快照結束時已寫入的位元組數（-1 = 尚未完成）；分段判斷容量時扣掉這部分。 */
+    private volatile long firstSnapshotBytes = -1;
+    private volatile long rawTotal;
+    private volatile long packedTotal;
+
     // 目前段落
-    private FileChannel segment;
+    private PackedFile segment;
     private String segmentName;
-    private long segmentPosition;
-    private long snapshotSizePosition = -1;
-    private boolean inSnapshot;
     private int segmentTicks;
 
-    // 區塊快取
-    private final Map<HashKey, Integer> chunkIndex = new HashMap<>();
+    // 區塊快取：內容雜湊前 64 位元 → (第 65～96 位元 << 32 | 編號)
+    private final Long2LongOpenHashMap chunkIndex = new Long2LongOpenHashMap();
     private int chunkCount;
-    private final Map<Integer, FileChannel> chunkFiles = new HashMap<>();
+    private PackedFile chunkFile;
     private final MessageDigest digest;
+    private final byte[] small = new byte[16];
 
-    public FlashbackWriter(Path dir, String name, String versionString, String worldName, int dataVersion, int protocolVersion) throws IOException {
+    public FlashbackWriter(Path dir, String name, String versionString, String worldName, int dataVersion, int protocolVersion,
+                           int compressionLevel) throws IOException {
         this.dir = dir;
         this.name = name;
         this.versionString = versionString;
         this.worldName = worldName;
         this.dataVersion = dataVersion;
         this.protocolVersion = protocolVersion;
-        Files.createDirectories(dir.resolve("level_chunk_caches"));
+        this.level = compressionLevel;
+        this.chunkIndex.defaultReturnValue(-1L);
+        Files.createDirectories(dir.resolve(CHUNK_DIR));
         try {
             this.digest = MessageDigest.getInstance("SHA-256");
         } catch (NoSuchAlgorithmException e) {
@@ -80,18 +89,20 @@ public final class FlashbackWriter {
         }
     }
 
-    public Path dir() {
-        return this.dir;
-    }
-
-    /** 扣掉開頭快照後的錄製內容大小；開頭快照尚未寫完時為 0。 */
+    /** 扣掉開頭快照後的錄製內容大小（未壓縮）；開頭快照尚未寫完時為 0。 */
     public long contentBytes() {
         long first = this.firstSnapshotBytes;
-        return first < 0 ? 0 : Math.max(0, this.bytesWritten.get() - first);
+        return first < 0 ? 0 : Math.max(0, this.rawTotal - first);
     }
 
+    /** 磁碟上的大小（已壓縮）。 */
     public long bytesWritten() {
-        return this.bytesWritten.get();
+        return this.packedTotal;
+    }
+
+    /** 未壓縮的總大小。 */
+    public long rawBytes() {
+        return this.rawTotal;
     }
 
     public int totalTicks() {
@@ -102,51 +113,51 @@ public final class FlashbackWriter {
         return this.segment != null;
     }
 
+    private void count() {
+        long raw = this.doneRaw;
+        long packed = this.donePacked;
+        if (this.segment != null) {
+            raw += this.segment.rawSize();
+            packed += this.segment.packedSize();
+        }
+        if (this.chunkFile != null) {
+            raw += this.chunkFile.rawSize();
+            packed += this.chunkFile.packedSize();
+        }
+        this.rawTotal = raw;
+        this.packedTotal = packed;
+    }
+
+    private void close(PackedFile f) throws IOException {
+        f.finish();
+        this.done.add(f.entry());
+        this.doneRaw += f.rawSize();
+        this.donePacked += f.packedSize();
+    }
+
     // ---------------------------------------------------------------- 段落
 
-    public void beginSegment() throws IOException {
+    /** 開始新的段落：檔頭與完整的快照內容。 */
+    public void beginSegment(ByteBuf snapshot, boolean forceSnapshot) throws IOException {
         if (this.segment != null) {
             throw new IllegalStateException(clre20.pMonitor.config.ConsoleText.t("rec-chunk-open"));
         }
         this.segmentName = "c" + this.segments.size() + ".flashback";
-        this.segment = FileChannel.open(this.dir.resolve(this.segmentName),
-            StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE);
-        this.segmentPosition = 0;
+        if (forceSnapshot) {
+            this.forced.add(this.segmentName);
+        }
+        this.segment = new PackedFile(this.dir.resolve(this.segmentName + PackedFile.SUFFIX), this.segmentName, this.level);
         this.segmentTicks = 0;
-        FlashbackFormat.writeHeader(this.buf);
-    }
-
-    public void beginSnapshot() {
-        if (this.inSnapshot) {
-            throw new IllegalStateException(clre20.pMonitor.config.ConsoleText.t("rec-snapshot-started"));
-        }
-        this.inSnapshot = true;
-        this.snapshotSizePosition = this.segmentPosition + this.buf.writerIndex();
-        this.buf.writeInt(0xDEADBEEF);
-    }
-
-    public void endSnapshot() throws IOException {
-        if (!this.inSnapshot) {
-            throw new IllegalStateException(clre20.pMonitor.config.ConsoleText.t("rec-snapshot-not-started"));
-        }
-        this.inSnapshot = false;
+        ByteBuf head = io.netty.buffer.Unpooled.buffer(256);
+        FlashbackFormat.writeHeader(head);
+        head.writeInt(snapshot.readableBytes());
+        write(head);
+        write(snapshot);
+        this.segment.sync();
+        count();
         if (this.firstSnapshotBytes < 0) {
-            this.firstSnapshotBytes = this.bytesWritten.get();
+            this.firstSnapshotBytes = this.rawTotal;
         }
-        long end = this.segmentPosition + this.buf.writerIndex();
-        int size = (int) (end - this.snapshotSizePosition - 4);
-        long bufStart = this.segmentPosition;
-        if (this.snapshotSizePosition >= bufStart) {
-            this.buf.setInt((int) (this.snapshotSizePosition - bufStart), size);
-        } else {
-            // 快照長度欄位已經寫進檔案，直接覆寫檔案中的位置
-            ByteBuffer bb = ByteBuffer.allocate(4).putInt(size);
-            bb.flip();
-            while (bb.hasRemaining()) {
-                this.segment.write(bb, this.snapshotSizePosition + (4 - bb.remaining()));
-            }
-        }
-        this.snapshotSizePosition = -1;
     }
 
     /** 結束目前段落並更新 metadata.json。 */
@@ -154,127 +165,126 @@ public final class FlashbackWriter {
         if (this.segment == null) {
             return;
         }
-        if (this.inSnapshot) {
-            endSnapshot();
-        }
         if (this.segmentTicks == 0) {
             // 避免長度為 0 的段落
-            nextTick();
+            this.small[0] = FlashbackFormat.NEXT_TICK;
+            this.small[1] = this.small[2] = this.small[3] = this.small[4] = 0;
+            this.segment.write(this.small, 0, 5);
+            this.segmentTicks++;
+            this.totalTicks++;
         }
-        flush();
-        this.segment.force(false);
-        this.segment.close();
+        if (this.chunkFile != null) {
+            this.chunkFile.sync();
+        }
+        PackedFile f = this.segment;
         this.segment = null;
+        close(f);
         this.segments.put(this.segmentName, this.segmentTicks);
         writeMetadata();
+        count();
     }
 
-    // ---------------------------------------------------------------- 動作
+    // ---------------------------------------------------------------- 內容
 
-    public void nextTick() throws IOException {
-        FlashbackFormat.writeVarInt(this.buf, FlashbackFormat.NEXT_TICK);
-        this.buf.writeInt(0);
-        this.segmentTicks++;
-        this.totalTicks++;
-        maybeFlush();
+    private void write(ByteBuf data) throws IOException {
+        this.segment.write(data.array(), data.arrayOffset() + data.readerIndex(), data.readableBytes());
     }
 
-    public int segmentTicks() {
-        return this.segmentTicks;
+    /** 寫入一批已經排好格式的動作。 */
+    public void actions(ByteBuf block, int ticks) throws IOException {
+        write(block);
+        this.segmentTicks += ticks;
+        this.totalTicks += ticks;
+        count();
     }
 
-    public void action(int id, byte[] payload) throws IOException {
-        FlashbackFormat.writeVarInt(this.buf, id);
-        this.buf.writeInt(payload.length);
-        this.buf.writeBytes(payload);
-        maybeFlush();
-    }
-
-    public void action(int id, ByteBuf payload) throws IOException {
-        FlashbackFormat.writeVarInt(this.buf, id);
-        this.buf.writeInt(payload.readableBytes());
-        this.buf.writeBytes(payload, payload.readerIndex(), payload.readableBytes());
-        maybeFlush();
-    }
-
-    public void gamePacket(byte[] encoded) throws IOException {
-        action(FlashbackFormat.GAME_PACKET, encoded);
-    }
-
-    public void configurationPacket(byte[] encoded) throws IOException {
-        action(FlashbackFormat.CONFIGURATION_PACKET, encoded);
-    }
-
-    /** 區塊封包：相同內容只存一次，之後用索引參照。 */
-    public void chunk(byte[] encoded) throws IOException {
+    /** 存一份區塊封包並回傳編號；相同內容只存一次。 */
+    public int storeChunk(byte[] encoded) throws IOException {
         this.digest.reset();
-        HashKey key = new HashKey(this.digest.digest(encoded));
-        Integer index = this.chunkIndex.get(key);
-        if (index == null) {
-            index = this.chunkCount++;
-            this.chunkIndex.put(key, index);
-            int file = index / FlashbackFormat.CHUNK_CACHE_SIZE;
-            FileChannel fc = this.chunkFiles.get(file);
-            if (fc == null) {
-                // 前一個快取檔已滿，關閉它
-                FileChannel prev = this.chunkFiles.remove(file - 1);
-                if (prev != null) {
-                    prev.close();
-                }
-                fc = FileChannel.open(this.dir.resolve("level_chunk_caches").resolve(String.valueOf(file)),
-                    StandardOpenOption.CREATE, StandardOpenOption.APPEND, StandardOpenOption.WRITE);
-                this.chunkFiles.put(file, fc);
-            }
-            ByteBuffer bb = ByteBuffer.allocate(4 + encoded.length);
-            bb.putInt(encoded.length).put(encoded).flip();
-            while (bb.hasRemaining()) {
-                fc.write(bb);
-            }
-            this.bytesWritten.addAndGet(4L + encoded.length);
+        ByteBuffer hash = ByteBuffer.wrap(this.digest.digest(encoded));
+        long key = hash.getLong();
+        int check = hash.getInt();
+        long found = this.chunkIndex.get(key);
+        if (found != -1L && (int) (found >>> 32) == check) {
+            return (int) found;
         }
-        ByteBuf payload = Unpooled.buffer(5);
-        FlashbackFormat.writeVarInt(payload, index);
-        action(FlashbackFormat.LEVEL_CHUNK_CACHED, payload);
-        payload.release();
+        int index = this.chunkCount++;
+        this.chunkIndex.put(key, (long) check << 32 | index);
+        if (index % FlashbackFormat.CHUNK_CACHE_SIZE == 0) {
+            if (this.chunkFile != null) {
+                PackedFile f = this.chunkFile;
+                this.chunkFile = null;
+                close(f);
+            }
+            String file = String.valueOf(index / FlashbackFormat.CHUNK_CACHE_SIZE);
+            this.chunkFile = new PackedFile(this.dir.resolve(CHUNK_DIR).resolve(file + PackedFile.SUFFIX), CHUNK_DIR + "/" + file, this.level);
+        }
+        ByteBuffer.wrap(this.small).putInt(encoded.length);
+        this.chunkFile.write(this.small, 0, 4);
+        this.chunkFile.write(encoded, 0, encoded.length);
+        return index;
+    }
+
+    /** 區塊封包：存進快取，段落裡只寫編號。 */
+    public int chunk(byte[] encoded) throws IOException {
+        int index = storeChunk(encoded);
+        ByteBuf b = io.netty.buffer.Unpooled.buffer(16);
+        FlashbackFormat.writeChunkRef(b, index);
+        write(b);
+        count();
+        return index;
+    }
+
+    /** 接續前一個檔案：把還在用的區塊從前一個檔案搬過來。key 是前一個檔案的編號。 */
+    public void importChunks(Path previousZip, Map<Integer, List<ChunkImage>> wanted) throws IOException {
+        if (wanted.isEmpty()) {
+            return;
+        }
+        int last = wanted.keySet().stream().mapToInt(Integer::intValue).max().orElse(-1);
+        try (ZipFile zip = new ZipFile(previousZip.toFile())) {
+            for (int file = 0; file <= last / FlashbackFormat.CHUNK_CACHE_SIZE; file++) {
+                ZipEntry entry = zip.getEntry(CHUNK_DIR + "/" + file);
+                if (entry == null) {
+                    continue;
+                }
+                try (InputStream raw = zip.getInputStream(entry); DataInputStream in = new DataInputStream(new java.io.BufferedInputStream(raw, 1 << 16))) {
+                    for (int i = file * FlashbackFormat.CHUNK_CACHE_SIZE; i <= last; i++) {
+                        int length;
+                        try {
+                            length = in.readInt();
+                        } catch (EOFException e) {
+                            break;
+                        }
+                        List<ChunkImage> images = wanted.get(i);
+                        if (images == null) {
+                            in.skipNBytes(length);
+                            continue;
+                        }
+                        int index = storeChunk(in.readNBytes(length));
+                        for (ChunkImage image : images) {
+                            image.index = index;
+                        }
+                    }
+                }
+            }
+        }
+        count();
+    }
+
+    /** 把目前的內容都送到磁碟（檔案系統快取）。 */
+    public void sync() throws IOException {
+        if (this.chunkFile != null) {
+            this.chunkFile.sync();
+        }
+        if (this.segment != null) {
+            this.segment.sync();
+        }
+        count();
     }
 
     // ---------------------------------------------------------------- 檔案
 
-    private void maybeFlush() throws IOException {
-        if (this.buf.writerIndex() >= FLUSH_THRESHOLD) {
-            flush();
-        }
-    }
-
-    public void flush() throws IOException {
-        if (this.segment == null || this.buf.writerIndex() == 0) {
-            return;
-        }
-        // 快照長度欄位還在緩衝區內時不能先寫出去（之後要回填）
-        if (this.inSnapshot && this.snapshotSizePosition >= this.segmentPosition) {
-            int keepFrom = (int) (this.snapshotSizePosition - this.segmentPosition);
-            if (keepFrom == 0) {
-                return;
-            }
-            writeOut(keepFrom);
-            return;
-        }
-        writeOut(this.buf.writerIndex());
-    }
-
-    private void writeOut(int length) throws IOException {
-        ByteBuffer bb = this.buf.nioBuffer(0, length);
-        while (bb.hasRemaining()) {
-            this.segment.write(bb);
-        }
-        this.segmentPosition += length;
-        this.bytesWritten.addAndGet(length);
-        // 保留尚未寫出的部分
-        this.buf.readerIndex(length);
-        this.buf.discardReadBytes();
-    }
-
-    private void writeMetadata() throws IOException {
+    private String metadata() {
         JsonObject meta = new JsonObject();
         meta.addProperty("uuid", this.replayId.toString());
         meta.addProperty("name", this.name);
@@ -289,44 +299,44 @@ public final class FlashbackWriter {
         for (Map.Entry<String, Integer> e : this.segments.entrySet()) {
             JsonObject c = new JsonObject();
             c.addProperty("duration", e.getValue());
-            c.addProperty("forcePlaySnapshot", false);
+            c.addProperty("forcePlaySnapshot", this.forced.contains(e.getKey()));
             chunks.add(e.getKey(), c);
         }
         meta.add("chunks", chunks);
+        return GSON.toJson(meta);
+    }
+
+    private void writeMetadata() throws IOException {
         Path tmp = this.dir.resolve("metadata.json.tmp");
-        Files.writeString(tmp, GSON.toJson(meta), StandardCharsets.UTF_8);
+        Files.writeString(tmp, metadata(), StandardCharsets.UTF_8);
         Files.move(tmp, this.dir.resolve("metadata.json"), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
     }
 
-    /** 關閉所有檔案（不寫 metadata）。 */
-    public void close() {
-        try {
-            if (this.segment != null) {
-                flush();
-                this.segment.close();
-                this.segment = null;
-            }
-        } catch (IOException ignored) {
+    /** 結束所有檔案，回傳 zip 要放的內容（metadata.json 排第一個）。 */
+    List<ZipAssembler.Entry> finish(byte[] info) throws IOException {
+        endSegment();
+        if (this.chunkFile != null) {
+            PackedFile f = this.chunkFile;
+            this.chunkFile = null;
+            close(f);
         }
-        for (FileChannel fc : this.chunkFiles.values()) {
-            try {
-                fc.close();
-            } catch (IOException ignored) {
-            }
-        }
-        this.chunkFiles.clear();
-        this.buf.release();
+        count();
+        List<ZipAssembler.Entry> out = new ArrayList<>();
+        out.add(ZipAssembler.Entry.stored("metadata.json", metadata().getBytes(StandardCharsets.UTF_8)));
+        out.addAll(this.done);
+        out.add(ZipAssembler.Entry.stored(RecordingFile.INFO_ENTRY, info));
+        return out;
     }
 
-    private record HashKey(byte[] hash) {
-        @Override
-        public boolean equals(Object o) {
-            return o instanceof HashKey k && Arrays.equals(this.hash, k.hash);
+    /** 發生錯誤：放掉檔案，留給下次啟動修復。 */
+    public void abort() {
+        if (this.segment != null) {
+            this.segment.abort();
+            this.segment = null;
         }
-
-        @Override
-        public int hashCode() {
-            return Arrays.hashCode(this.hash);
+        if (this.chunkFile != null) {
+            this.chunkFile.abort();
+            this.chunkFile = null;
         }
     }
 }

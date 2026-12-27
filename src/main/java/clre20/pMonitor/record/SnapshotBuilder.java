@@ -9,7 +9,6 @@ import io.netty.buffer.Unpooled;
 import org.bukkit.entity.Player;
 
 import java.util.ArrayList;
-import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -19,133 +18,73 @@ import java.util.Set;
 /**
  * 建立 Flashback 快照：把「客戶端此刻看到的一切」轉成一連串動作。
  * <p>
- * 必須在主執行緒呼叫。快取類資料（玩家列表、計分板…）在持有 ClientState 鎖時讀取，
- * 並在同一個鎖內掛上錄製器，確保快照與之後擷取的封包之間沒有遺漏或重複。
- * 區塊與實體則依伺服器現況重新產生，內容最準確。
+ * 分成兩半：{@link #collect} 在玩家所在的執行緒、持有 ClientState 鎖時抄下需要的東西（很快），
+ * {@link #encode} 在寫檔執行緒把它們編碼成快照內容。
  */
 final class SnapshotBuilder {
 
-    enum Type { CONFIG, GAME, CHUNK, RAW }
-
-    /** 快照中的一個項目；RAW 是已經編碼好的動作內容。 */
-    record Item(Type type, Object packet, int action, byte[] raw) {
-        static Item config(Object p) {
-            return new Item(Type.CONFIG, p, 0, null);
-        }
-
-        static Item game(Object p) {
-            return new Item(Type.GAME, p, 0, null);
-        }
-
-        static Item chunk(Object p) {
-            return new Item(Type.CHUNK, p, 0, null);
-        }
-
-        static Item raw(int action, byte[] data) {
-            return new Item(Type.RAW, null, action, data);
-        }
+    /** 一個實體：新增封包、累積的狀態與目前位置。 */
+    private record EntityCopy(int id, List<Object> spawn, List<Object> data, List<Object[]> equipment, List<Object> attributes,
+                              Object motion, Object passengers, Object link, double[] pos, boolean onGround) {
     }
 
-    /**
-     * 快照結果，連同初始的實體位置（給錄製器之後比對用）。
-     * replayAfter：Flashback 載入回放時，第一個快照裡的計分板、王者血條、Tab 標題等
-     * 會在觀看者加入前就被轉送而遺失，所以快照後再當一般封包送一次。
-     */
-    /** positions 的值與 Recorder.lastPositions 相同：[x, y, z, yRot, xRot, headRot, onGround, 存在標記]。 */
-    record Result(List<Item> items, Map<Integer, double[]> positions, List<Object> replayAfter,
-                  int chunkIndex, long[] chunkOrder, Object level) {
+    /** 快照裡引用的區塊：image 的編號由寫檔執行緒填入；updates 是之後才收到的變化。 */
+    record ChunkRef(long key, ChunkImage image, byte[][] updates) {
     }
 
-    private static final boolean DEBUG = Boolean.getBoolean("pmonitor.debug.snapshot");
+    /** collect 的結果。 */
+    static final class Data {
+        final List<Object> packs = new ArrayList<>();
+        final List<Object> game = new ArrayList<>();
+        final List<Object> afterChunks = new ArrayList<>();
+        final List<EntityCopy> entities = new ArrayList<>();
+        final List<Object> maps = new ArrayList<>();
+        /** Flashback 載入回放時，第一個快照裡的計分板、王者血條、Tab 標題等會遺失，所以快照後再當一般封包送一次。 */
+        final List<Object> replayAfter = new ArrayList<>();
+        final List<ChunkRef> chunks = new ArrayList<>();
+        /** 沒有錄到內容、要請伺服器產生的區塊（由近到遠）。 */
+        long[] missing = new long[0];
+        byte[] localPlayer;
+        Object login;
+        String dimension;
+    }
 
     private SnapshotBuilder() {
     }
 
-    /** 依伺服器現況產生一個區塊封包；區塊已卸載時回傳 null。必須在主執行緒呼叫。 */
-    static Item chunkItem(Nms nms, Object level, long key) {
-        Object chunk = nms.chunkPacket(level, PacketFields.keyX(key), PacketFields.keyZ(key));
-        return chunk == null ? null : Item.chunk(chunk);
-    }
-
-    /**
-     * 讀取快取並在同一個鎖內執行 {@code underLock}（通常是掛上錄製器或排空佇列）。
-     */
-    static Result build(Nms nms, Player player, ClientState state, Runnable underLock) {
-        return build(nms, player, state, underLock, false);
-    }
-
-    /**
-     * @param deferChunks true 時不在這裡產生區塊封包，只回傳要產生的區塊（由近到遠）與插入位置，
-     *                    由呼叫端分散到之後幾個 tick 產生（見 {@link #chunkItem}）
-     */
-    static Result build(Nms nms, Player player, ClientState state, Runnable underLock, boolean deferChunks) {
+    /** 在玩家所在的執行緒呼叫，並且必須持有 state 的鎖。 */
+    static Data collect(Nms nms, Player player, ClientState state, Map<Long, ChunkImage> images) {
         Object sp = nms.handle(player);
         Object level = nms.level(sp);
-        List<Item> items = new ArrayList<>();
-        Map<Integer, double[]> positions = new HashMap<>();
-
-        long[] chunkKeys;
-        List<ClientState.EntityState> entities;
-        int selfId;
-        Object login;
-        List<Object> interfacePackets;
-        List<Object> environment;
-        List<Object> packs;
-        List<Object> selfStatus;
-        List<Object> maps;
-        boolean late;
-
-        synchronized (state) {
-            late = state.isLateJoin();
-            if (late && state.chunkKeys().length == 0) {
-                seedFromServer(nms, player, sp, level, state);
-            }
-            chunkKeys = state.chunkKeys();
-            entities = state.entityStates();
-            selfId = state.selfId() >= 0 ? state.selfId() : nms.entityId(sp);
-            login = state.loginPacket();
-            interfacePackets = state.interfacePackets(nms);
-            environment = state.environmentPackets();
-            packs = state.resourcePackPackets();
-            selfStatus = state.selfStatusPackets();
-            maps = state.mapPackets();
-            if (DEBUG) {
-                java.util.logging.Logger.getLogger("PMonitor").info(clre20.pMonitor.config.ConsoleText.t("debug-snapshot", "player", player.getName(), "late", late,
-                    "chunks", chunkKeys.length, "entities", entities.size(), "login", login != null,
-                    "dim", state.dimension(), "playing", state.isPlaying(), "state", System.identityHashCode(state)));
-            }
-            // 快照內容的擷取點：從這裡開始的封包都交給錄製器
-            underLock.run();
+        Data out = new Data();
+        boolean late = state.isLateJoin();
+        if (late && state.chunkKeys().length == 0) {
+            seedFromServer(nms, player, sp, level, state);
         }
-
-        // ---- 設定階段：功能旗標、完整註冊表、標籤、資源包
-        for (Object p : nms.configurationPackets()) {
-            items.add(Item.config(p));
-        }
-        items.add(Item.config(nms.resourcePackPopAll()));
-        for (Object p : packs) {
-            items.add(Item.config(p));
-        }
+        int selfId = state.selfId() >= 0 ? state.selfId() : nms.entityId(sp);
+        Object login = state.loginPacket();
+        List<Object> interfacePackets = state.interfacePackets(nms);
+        out.packs.addAll(state.resourcePackPackets());
+        out.maps.addAll(state.mapPackets());
+        out.dimension = state.dimension() == null ? nms.dimensionId(level) : state.dimension();
 
         // ---- 進入遊戲
         Object spawnInfo = nms.spawnInfo(sp);
-        Object loginPacket;
         if (login != null) {
             Map<String, Object> o = new HashMap<>();
             o.put("playerId", selfId);
             o.put("commonPlayerSpawnInfo", spawnInfo);
-            loginPacket = Ref.copyRecord(login, o);
+            out.login = Ref.copyRecord(login, o);
         } else {
-            loginPacket = nms.fallbackLogin(sp, spawnInfo);
+            out.login = nms.fallbackLogin(sp, spawnInfo);
         }
-        items.add(Item.game(loginPacket));
-        items.add(Item.raw(FlashbackFormat.CREATE_LOCAL_PLAYER, createLocalPlayer(nms, sp)));
+        out.localPlayer = createLocalPlayer(nms, sp);
 
         // 玩家本身的資料（實體資料、屬性、裝備；不含新增實體封包）
         List<Object> selfPairing = nms.pairingPackets(level, sp, selfId);
         if (selfPairing != null) {
             for (Object p : selfPairing) {
-                addGame(nms, items, p, true);
+                flatten(nms, out.game, p, true);
             }
         }
 
@@ -153,110 +92,213 @@ final class SnapshotBuilder {
         if (late && interfacePackets.isEmpty()) {
             interfacePackets = List.of(nms.playerInfoAllOnline());
         }
-        List<Object> replayAfter = new ArrayList<>();
         for (Object p : interfacePackets) {
-            items.add(Item.game(p));
+            out.game.add(p);
             if (p.getClass() != nms.packets.playerInfoUpdate) {
-                replayAfter.add(p);
+                out.replayAfter.add(p);
             }
         }
-        for (Object p : environment) {
-            items.add(Item.game(p));
-        }
+        out.game.addAll(state.environmentPackets());
 
-        // ---- 區塊（依伺服器現況重新產生，由近到遠）
+        // ---- 區塊（由近到遠）
         int pcx = (int) Math.floor(nms.x(sp)) >> 4;
         int pcz = (int) Math.floor(nms.z(sp)) >> 4;
-        List<long[]> ordered = new ArrayList<>(chunkKeys.length);
-        for (long key : chunkKeys) {
-            int dx = PacketFields.keyX(key) - pcx;
-            int dz = PacketFields.keyZ(key) - pcz;
-            ordered.add(new long[]{key, (long) dx * dx + (long) dz * dz});
-        }
-        ordered.sort(Comparator.comparingLong(a -> a[1]));
-        int chunkIndex = items.size();
-        long[] chunkOrder = new long[ordered.size()];
-        for (int i = 0; i < chunkOrder.length; i++) {
-            chunkOrder[i] = ordered.get(i)[0];
-        }
-        if (!deferChunks) {
-            for (long key : chunkOrder) {
-                Item chunk = chunkItem(nms, level, key);
-                if (chunk != null) {
-                    items.add(chunk);
-                }
+        List<Long> missing = new ArrayList<>();
+        long[] keys = state.chunkKeys();
+        it.unimi.dsi.fastutil.longs.LongArrays.quickSort(keys, (a, b) -> {
+            int c = Integer.compare(distance(a, pcx, pcz), distance(b, pcx, pcz));
+            return c != 0 ? c : Long.compare(a, b);
+        });
+        for (long key : keys) {
+            ChunkImage image = images.get(key);
+            if (image == null || image.rebuild) {
+                missing.add(key);
+            } else {
+                out.chunks.add(new ChunkRef(key, image, image.updates()));
             }
-            chunkOrder = new long[0];
         }
+        out.missing = missing.stream().mapToLong(Long::longValue).toArray();
 
         // ---- 玩家狀態：血量、經驗、效果、快捷欄
-        for (Object p : selfStatus) {
-            items.add(Item.game(p));
-        }
-        items.add(Item.game(nms.heldSlotPacket(player.getInventory().getHeldItemSlot())));
+        out.afterChunks.addAll(state.selfStatusPackets());
+        out.afterChunks.add(nms.heldSlotPacket(player.getInventory().getHeldItemSlot()));
         for (int i = 0; i < 9; i++) {
-            items.add(Item.game(nms.playerInventoryPacket(i, nms.copyItem(nms.hotbarItem(sp, i)))));
+            out.afterChunks.add(nms.playerInventoryPacket(i, nms.copyItem(nms.hotbarItem(sp, i))));
         }
 
         // ---- 實體
-        positions.put(selfId, new double[]{nms.x(sp), nms.y(sp), nms.z(sp), nms.yRot(sp), nms.xRot(sp), nms.headRot(sp), nms.onGround(sp) ? 1 : 0, 0});
-        List<double[]> fakePositions = new ArrayList<>();
         Set<Integer> written = new HashSet<>();
-        for (ClientState.EntityState e : entities) {
+        for (ClientState.EntityState e : state.entityStates()) {
             if (e.id == selfId || !written.add(e.id)) {
                 continue;
             }
-            Object real = nms.entityById(level, e.id);
-            if (real != null) {
-                List<Object> pairing = nms.pairingPackets(level, sp, e.id);
-                if (pairing != null) {
-                    for (Object p : pairing) {
-                        addGame(nms, items, p, false);
-                    }
-                    positions.put(e.id, new double[]{nms.x(real), nms.y(real), nms.z(real), nms.yRot(real), nms.xRot(real), nms.headRot(real), nms.onGround(real) ? 1 : 0, 0});
+            List<Object> spawn = new ArrayList<>(1);
+            if (e.addPacket != null) {
+                spawn.add(e.addPacket);
+            } else {
+                // 插件中途載入，沒看到新增封包：跟伺服器要
+                List<Object> pairing = nms.entityById(level, e.id) == null ? null : nms.pairingPackets(level, sp, e.id);
+                if (pairing == null) {
                     continue;
                 }
+                for (Object p : pairing) {
+                    flatten(nms, spawn, p, false);
+                }
             }
-            if (e.addPacket == null) {
-                continue;
-            }
-            // 只存在於封包中的實體（全息圖、NPC 等）：用快取重建
-            items.add(Item.game(e.addPacket));
-            if (!e.data.isEmpty()) {
-                items.add(Item.game(nms.fields.buildEntityData(e.id, new ArrayList<>(e.dataValues()))));
-            }
-            if (!e.equipment.isEmpty()) {
-                items.add(Item.game(nms.equipmentPacket(e.id, e.equipmentList())));
-            }
-            if (e.passengers != null) {
-                items.add(Item.game(e.passengers));
-            }
-            double[] pos = new double[]{e.pos[0], e.pos[1], e.pos[2], e.pos[3], e.pos[4], e.pos[5], e.onGround ? 1 : 0, 0};
-            positions.put(e.id, pos);
-            fakePositions.add(new double[]{e.id, pos[0], pos[1], pos[2], pos[3], pos[4], pos[5], pos[6]});
+            out.entities.add(new EntityCopy(e.id, spawn, new ArrayList<>(e.data.values()), e.equipmentList(),
+                new ArrayList<>(e.attributes.values()), e.motion, e.passengers, e.link, e.pos.clone(), e.onGround));
         }
-        if (!fakePositions.isEmpty()) {
-            items.add(Item.raw(FlashbackFormat.MOVE_ENTITIES, moveEntities(nms.dimensionId(level), fakePositions)));
-        }
-
-        // ---- 地圖
-        for (Object p : maps) {
-            items.add(Item.game(p));
-        }
-        return new Result(items, positions, replayAfter, chunkIndex, chunkOrder, level);
+        return out;
     }
 
-    private static void addGame(Nms nms, List<Item> items, Object packet, boolean skipAddEntity) {
+    private static int distance(long key, int cx, int cz) {
+        int dx = PacketFields.keyX(key) - cx;
+        int dz = PacketFields.keyZ(key) - cz;
+        return dx * dx + dz * dz;
+    }
+
+    /** 把 collect 的結果編碼成快照內容（寫檔執行緒）。 */
+    static ByteBuf encode(Nms nms, Object codec, Data d) {
+        ByteBuf buf = Unpooled.buffer(512 * 1024);
+        // ---- 設定階段：功能旗標、完整註冊表、標籤、資源包
+        for (byte[] p : nms.configurationPackets()) {
+            raw(buf, FlashbackFormat.CONFIGURATION_PACKET, p);
+        }
+        packet(nms, buf, FlashbackFormat.CONFIGURATION_PACKET, nms.configCodec(), nms.resourcePackPopAll());
+        for (Object p : d.packs) {
+            packet(nms, buf, FlashbackFormat.CONFIGURATION_PACKET, nms.configCodec(), p);
+        }
+        packet(nms, buf, FlashbackFormat.GAME_PACKET, codec, d.login);
+        raw(buf, FlashbackFormat.CREATE_LOCAL_PLAYER, d.localPlayer);
+        for (Object p : d.game) {
+            packet(nms, buf, FlashbackFormat.GAME_PACKET, codec, p);
+        }
+        for (ChunkRef c : d.chunks) {
+            if (c.image.index >= 0) {
+                FlashbackFormat.writeChunkRef(buf, c.image.index);
+            }
+        }
+        for (Object p : d.afterChunks) {
+            packet(nms, buf, FlashbackFormat.GAME_PACKET, codec, p);
+        }
+        for (EntityCopy e : d.entities) {
+            for (Object p : e.spawn) {
+                packet(nms, buf, FlashbackFormat.GAME_PACKET, codec, p);
+            }
+            if (!e.data.isEmpty()) {
+                packet(nms, buf, FlashbackFormat.GAME_PACKET, codec, nms.fields.buildEntityData(e.id, e.data));
+            }
+            for (Object p : e.attributes) {
+                packet(nms, buf, FlashbackFormat.GAME_PACKET, codec, p);
+            }
+            if (!e.equipment.isEmpty()) {
+                packet(nms, buf, FlashbackFormat.GAME_PACKET, codec, nms.equipmentPacket(e.id, e.equipment));
+            }
+            if (e.motion != null) {
+                packet(nms, buf, FlashbackFormat.GAME_PACKET, codec, e.motion);
+            }
+        }
+        if (!d.entities.isEmpty()) {
+            int length = begin(buf, FlashbackFormat.MOVE_ENTITIES);
+            moveHeader(buf, d.dimension, d.entities.size());
+            for (EntityCopy e : d.entities) {
+                moveEntry(buf, e.id, e.pos, e.onGround);
+            }
+            end(buf, length);
+            // 騎乘與拴繩要等所有實體都存在才有效
+            for (EntityCopy e : d.entities) {
+                if (e.passengers != null) {
+                    packet(nms, buf, FlashbackFormat.GAME_PACKET, codec, e.passengers);
+                }
+                if (e.link != null) {
+                    packet(nms, buf, FlashbackFormat.GAME_PACKET, codec, e.link);
+                }
+            }
+        }
+        for (Object p : d.maps) {
+            packet(nms, buf, FlashbackFormat.GAME_PACKET, codec, p);
+        }
+        return buf;
+    }
+
+    /** 快照之後要接著寫的動作：重送的介面封包、區塊之後的變化。 */
+    static ByteBuf encodeAfter(Nms nms, Object codec, Data d) {
+        ByteBuf buf = Unpooled.buffer(16 * 1024);
+        for (Object p : d.replayAfter) {
+            packet(nms, buf, FlashbackFormat.GAME_PACKET, codec, p);
+        }
+        for (ChunkRef c : d.chunks) {
+            if (c.image.index >= 0) {
+                for (byte[] u : c.updates) {
+                    raw(buf, FlashbackFormat.GAME_PACKET, u);
+                }
+            }
+        }
+        return buf;
+    }
+
+    // ---------------------------------------------------------------- 動作格式
+
+    /** 開始一個動作，回傳長度欄位的位置。 */
+    static int begin(ByteBuf buf, int action) {
+        FlashbackFormat.writeVarInt(buf, action);
+        int at = buf.writerIndex();
+        buf.writeInt(0);
+        return at;
+    }
+
+    static void end(ByteBuf buf, int lengthIndex) {
+        buf.setInt(lengthIndex, buf.writerIndex() - lengthIndex - 4);
+    }
+
+    static void raw(ByteBuf buf, int action, byte[] payload) {
+        FlashbackFormat.writeVarInt(buf, action);
+        buf.writeInt(payload.length);
+        buf.writeBytes(payload);
+    }
+
+    /** 編碼一個封包；失敗時還原緩衝區，單一封包出錯不影響錄製。 */
+    static boolean packet(Nms nms, ByteBuf buf, int action, Object codec, Object packet) {
+        int mark = buf.writerIndex();
+        try {
+            int length = begin(buf, action);
+            nms.encodeTo(codec, buf, packet);
+            end(buf, length);
+            return true;
+        } catch (Throwable t) {
+            buf.writerIndex(mark);
+            return false;
+        }
+    }
+
+    static void moveHeader(ByteBuf buf, String dimension, int count) {
+        FlashbackFormat.writeVarInt(buf, 1);
+        FlashbackFormat.writeString(buf, dimension);
+        FlashbackFormat.writeVarInt(buf, count);
+    }
+
+    /** ActionMoveEntities 的一筆；pos 為 {x, y, z, yRot, xRot, headRot}。 */
+    static void moveEntry(ByteBuf buf, int id, double[] pos, boolean onGround) {
+        FlashbackFormat.writeVarInt(buf, id);
+        buf.writeDouble(pos[0]);
+        buf.writeDouble(pos[1]);
+        buf.writeDouble(pos[2]);
+        buf.writeFloat(wrap((float) pos[3]));
+        buf.writeFloat(wrap((float) pos[4]));
+        buf.writeFloat(wrap((float) pos[5]));
+        buf.writeBoolean(onGround);
+    }
+
+    private static void flatten(Nms nms, List<Object> out, Object packet, boolean skipAddEntity) {
         if (packet.getClass() == nms.packets.bundle) {
             for (Object sub : nms.fields.subPackets(packet)) {
-                addGame(nms, items, sub, skipAddEntity);
+                flatten(nms, out, sub, skipAddEntity);
             }
             return;
         }
-        if (skipAddEntity && packet.getClass() == nms.packets.addEntity) {
-            return;
+        if (!skipAddEntity || packet.getClass() != nms.packets.addEntity) {
+            out.add(packet);
         }
-        items.add(Item.game(packet));
     }
 
     /** 插件在玩家進服後才載入：用伺服器現況推估客戶端已有的區塊與實體。 */
@@ -282,53 +324,24 @@ final class SnapshotBuilder {
     }
 
     /** ActionCreateLocalPlayer 的內容。 */
-    static byte[] createLocalPlayer(Nms nms, Object sp) {
+    private static byte[] createLocalPlayer(Nms nms, Object sp) {
         ByteBuf buf = Unpooled.buffer(512);
-        try {
-            FlashbackFormat.writeUuid(buf, (java.util.UUID) Ref.call(sp, "getUUID"));
-            buf.writeDouble(nms.x(sp));
-            buf.writeDouble(nms.y(sp));
-            buf.writeDouble(nms.z(sp));
-            buf.writeFloat(nms.xRot(sp));
-            buf.writeFloat(nms.yRot(sp));
-            buf.writeFloat(nms.headRot(sp));
-            double[] v = nms.velocity(sp);
-            buf.writeDouble(v[0]);
-            buf.writeDouble(v[1]);
-            buf.writeDouble(v[2]);
-            nms.encodeGameProfile(buf, nms.gameProfile(sp));
-            FlashbackFormat.writeVarInt(buf, nms.gameModeId(sp));
-            byte[] out = new byte[buf.readableBytes()];
-            buf.readBytes(out);
-            return out;
-        } finally {
-            buf.release();
-        }
-    }
-
-    /** ActionMoveEntities 的內容；每筆為 {id, x, y, z, yRot, xRot, headRot, onGround}。 */
-    static byte[] moveEntities(String dimension, List<double[]> entries) {
-        ByteBuf buf = Unpooled.buffer(64 + entries.size() * 48);
-        try {
-            FlashbackFormat.writeVarInt(buf, 1);
-            FlashbackFormat.writeString(buf, dimension);
-            FlashbackFormat.writeVarInt(buf, entries.size());
-            for (double[] e : entries) {
-                FlashbackFormat.writeVarInt(buf, (int) e[0]);
-                buf.writeDouble(e[1]);
-                buf.writeDouble(e[2]);
-                buf.writeDouble(e[3]);
-                buf.writeFloat(wrap((float) e[4]));
-                buf.writeFloat(wrap((float) e[5]));
-                buf.writeFloat(wrap((float) e[6]));
-                buf.writeBoolean(e[7] != 0);
-            }
-            byte[] out = new byte[buf.readableBytes()];
-            buf.readBytes(out);
-            return out;
-        } finally {
-            buf.release();
-        }
+        FlashbackFormat.writeUuid(buf, (java.util.UUID) Ref.call(sp, "getUUID"));
+        buf.writeDouble(nms.x(sp));
+        buf.writeDouble(nms.y(sp));
+        buf.writeDouble(nms.z(sp));
+        buf.writeFloat(nms.xRot(sp));
+        buf.writeFloat(nms.yRot(sp));
+        buf.writeFloat(nms.headRot(sp));
+        double[] v = nms.velocity(sp);
+        buf.writeDouble(v[0]);
+        buf.writeDouble(v[1]);
+        buf.writeDouble(v[2]);
+        nms.encodeGameProfile(buf, nms.gameProfile(sp));
+        FlashbackFormat.writeVarInt(buf, nms.gameModeId(sp));
+        byte[] out = new byte[buf.readableBytes()];
+        buf.readBytes(out);
+        return out;
     }
 
     /** 角度換算到 -180 ~ 180。 */

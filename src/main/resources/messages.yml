@@ -35,7 +35,9 @@ help:
   version: " &f/{label} version &7版本與檢查更新"
   start: " &f/{label} start <玩家> &7開始錄製（離線則下次進服錄）"
   stop: " &f/{label} stop <玩家> &7停止錄製／取消待命／關閉自動錄製"
+  auto: " &f/{label} auto <玩家|all> [on|off] &7每次進服自動錄製"
   status: " &f/{label} status &7錄製狀態"
+  perf: " &f/{label} perf &7錄製花費的效能"
   list: " &f/{label} list [玩家] &7錄製檔列表"
   download: " &f/{label} download <檔名> &7下載連結"
   delete: " &f/{label} delete <檔名> &7刪除錄製檔"
@@ -63,6 +65,8 @@ notify-start: "&7你的畫面正在被錄製。"
 notify-stop: "&7錄製已結束。"
 auto-on: "&a已開啟 {player} 的自動錄製。"
 auto-off: "&e已關閉 {player} 的自動錄製。"
+auto-all-on: "&a已開啟全部玩家自動錄製，線上玩家立刻開始。"
+auto-all-off: "&e已關閉全部玩家自動錄製，錄製中的會錄到離線為止。"
 
 # ===== 狀態 =====
 status-header: "&b===== 錄製狀態 ====="
@@ -70,9 +74,12 @@ status-recording-line: " &c● &f{player} &7{duration} &8{size} 第 {part} 段"
 status-waiting-line: " &e◎ &f{player} &7等待進入遊戲"
 status-armed-line: " &e◎ &f{player} &7下次進服錄製"
 status-auto-line: " &a↻ &f{player} &7自動錄製"
+status-auto-all-line: " &a↻ &7全部玩家自動錄製"
 status-none: " &7沒有錄製中或待命的玩家。"
 status-storage: " &7容量：&f{used} &7（提醒 {warn}／上限 {stop}）"
 status-blocked: " &c容量已滿，錄製已停止。"
+
+perf: "&7錄製中 &f{count} &7人，每 tick &f{tick} ms&7（每人 {tick-player}，單人最久 {max} ms），網路 &f{network}%&7、寫檔 &f{writer}% &7核心，每小時 &f{hour}&7（每人 {hour-player}），待寫 {backlog}"
 
 # ===== 錄製檔 =====
 status:
@@ -214,6 +221,19 @@ gui:
     lore:
       - "&7每次進服都錄"
       - "&e左鍵：切換"
+  auto-all:
+    name: "&b全部自動錄製：{state}"
+    lore:
+      - "&7所有玩家進服就錄，離線存檔"
+      - "&e左鍵：切換"
+  perf:
+    name: "&f錄製花費"
+    lore:
+      - "&7錄製中：&f{count} 人"
+      - "&7每 tick：&f{tick} ms"
+      - "&7網路／寫檔：&f{network}%／{writer}% 核心"
+      - "&7每小時：&f{hour}"
+      - "&7待寫：&f{backlog}"
   player-files:
     name: "&f錄製檔"
     lore:
@@ -275,7 +295,6 @@ console:
     split: "分段"
     storage: "容量已滿"
     error: "錯誤"
-  snapshot-slow: "{player} 的快照花了 {ms} ms（{ticks} tick，單 tick 最多 {max} ms，{items} 項、區塊 {chunks}）"
   save-failed: "存檔失敗：{file}"
   write-failed: "寫入錄製檔出錯（{player}）：{error}"
   shutdown-saving: "正在儲存 {count} 個錄製檔，完成前不會關服…"
@@ -287,7 +306,9 @@ console:
   recover-empty: "{file} 沒有內容，已刪除"
   recover-failed: "修復 {file} 失敗"
   retention-deleted: "已刪除 {count} 個超過 {days} 天的錄製檔"
-  retention-delete-failed: "無法刪除過期檔 {file}：{error}"
+  oldest-deleted: "容量已達上限，刪除最舊的 {count} 個錄製檔（{size}）"
+  write-overrun: "{player} 有 {size} MB 等待寫入，磁碟跟不上，暫停錄製到寫完為止"
+  retention-delete-failed: "無法刪除錄製檔 {file}：{error}"
   index-scan-failed: "掃描錄製檔失敗：{error}"
   index-read-failed: "無法讀取 {file}：{error}"
   playerdata-save-failed: "儲存玩家資料失敗：{error}"
@@ -302,11 +323,7 @@ console:
   yaml-upgraded: "{file}：已更新到新版格式（舊檔備份為 {file}.bak）"
   yaml-update-failed: "更新 {file} 失敗：{reason}"
   yaml-builtin-unreadable: "讀取內建的 {file} 失敗：{reason}"
-  debug-login: "[debug] login 封包 state={state} uuid={uuid}"
-  debug-respawn: "[debug] respawn 封包 {from} -> {to} state={state} chunks={chunks}"
   debug-late-join: "pmonitor.debug.lateJoin 已開啟：不在連線建立時攔截"
-  debug-snapshot: "[debug] 快照 {player}：late={late} chunks={chunks} entities={entities} login={login} dim={dim} playing={playing} state={state}"
-  nms-vec-codec: "無法建立 VecDeltaCodec"
   nms-call-failed-short: "呼叫失敗：{reason}"
   nms-no-class: "找不到類別 {name}"
   nms-field-access: "無法存取欄位 {name}：{reason}"
@@ -327,8 +344,6 @@ console:
   nms-read-failed: "讀取 {name} 失敗：{reason}"
   rec-varint-too-long: "VarInt 太長"
   rec-chunk-open: "上一段還沒結束"
-  rec-snapshot-started: "快照已經開始"
-  rec-snapshot-not-started: "快照還沒開始"
   rec-snapshot-failed: "產生快照區塊失敗"
   rec-packet-failed: "無法記錄封包 {packet}"
   rec-action-failed: "記錄玩家動作時發生錯誤"

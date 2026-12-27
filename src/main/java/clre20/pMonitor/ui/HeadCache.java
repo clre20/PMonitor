@@ -84,7 +84,7 @@ public final class HeadCache {
             if (error == null && updated != null && updated.hasTextures()) {
                 this.profiles.put(uuid, updated);
                 if (this.plugin.isEnabled()) {
-                    Bukkit.getScheduler().runTask(this.plugin, () -> this.plugin.menus().refreshOpen());
+                    clre20.pMonitor.util.Tasks.global(this.plugin, () -> this.plugin.menus().refreshOpen());
                 }
             }
         });

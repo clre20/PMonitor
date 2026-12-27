@@ -1,6 +1,7 @@
 package clre20.pMonitor.ui;
 
 import clre20.pMonitor.util.Log;
+import clre20.pMonitor.util.Tasks;
 import clre20.pMonitor.PMonitor;
 import org.bukkit.Bukkit;
 import org.bukkit.Sound;
@@ -12,12 +13,20 @@ import org.bukkit.event.inventory.ClickType;
 import org.bukkit.event.inventory.InventoryClickEvent;
 import org.bukkit.event.inventory.InventoryCloseEvent;
 import org.bukkit.event.inventory.InventoryDragEvent;
+import org.bukkit.event.inventory.InventoryOpenEvent;
+import org.bukkit.event.player.PlayerQuitEvent;
 import org.bukkit.inventory.Inventory;
+
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 
 /** 介面事件：一律取消物品移動，只處理左鍵；Esc 關閉時回到上一層。 */
 public final class Menus implements Listener {
 
     private final PMonitor plugin;
+    /** 正開著介面的玩家（關閉後最晚 1 秒、離線時立刻移除）。 */
+    private final Set<UUID> viewers = ConcurrentHashMap.newKeySet();
 
     public Menus(PMonitor plugin) {
         this.plugin = plugin;
@@ -35,16 +44,36 @@ public final class Menus implements Listener {
 
     /** 每秒重畫開著的介面（更新錄製時間、頭顱外觀等）。 */
     public void refreshOpen() {
-        for (Player p : Bukkit.getOnlinePlayers()) {
-            Inventory top = p.getOpenInventory().getTopInventory();
-            if (top.getHolder(false) instanceof Menu menu) {
-                try {
-                    menu.render();
-                } catch (Throwable t) {
-                    Log.warn("gui-error", "error", String.valueOf(t));
-                }
+        for (UUID id : this.viewers) {
+            Player p = Bukkit.getPlayer(id);
+            if (p == null) {
+                this.viewers.remove(id);
+                continue;
             }
+            Tasks.player(this.plugin, p, () -> {
+                if (p.getOpenInventory().getTopInventory().getHolder(false) instanceof Menu menu) {
+                    try {
+                        menu.render();
+                    } catch (Throwable t) {
+                        Log.warn("gui-error", "error", String.valueOf(t));
+                    }
+                } else {
+                    this.viewers.remove(id);
+                }
+            });
         }
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onOpen(InventoryOpenEvent event) {
+        if (event.getInventory().getHolder(false) instanceof Menu && event.getPlayer() instanceof Player p) {
+            this.viewers.add(p.getUniqueId());
+        }
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void onQuit(PlayerQuitEvent event) {
+        this.viewers.remove(event.getPlayer().getUniqueId());
     }
 
     public void closeAll() {
@@ -73,8 +102,11 @@ public final class Menus implements Listener {
         if (slot < 0 || slot >= top.getSize()) {
             return;
         }
-        Bukkit.getScheduler().runTask(this.plugin, () -> {
-            if (event.getWhoClicked() instanceof Player p && p.getOpenInventory().getTopInventory() == top) {
+        if (!(event.getWhoClicked() instanceof Player p)) {
+            return;
+        }
+        Tasks.player(this.plugin, p, () -> {
+            if (p.getOpenInventory().getTopInventory() == top) {
                 try {
                     menu.click(slot);
                 } catch (Throwable t) {
@@ -104,7 +136,7 @@ public final class Menus implements Listener {
             return;
         }
         // Esc = 回上一層
-        Bukkit.getScheduler().runTask(this.plugin, () -> {
+        Tasks.player(this.plugin, player, () -> {
             if (player.isOnline() && !(player.getOpenInventory().getTopInventory().getHolder(false) instanceof Menu)) {
                 menu.parent().open();
             }

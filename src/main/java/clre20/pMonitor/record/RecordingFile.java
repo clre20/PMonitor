@@ -5,9 +5,8 @@ import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.google.gson.JsonObject;
 
-import java.io.BufferedOutputStream;
 import java.io.IOException;
-import java.io.OutputStream;
+import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -21,8 +20,6 @@ import java.util.List;
 import java.util.UUID;
 import java.util.stream.Stream;
 import java.util.zip.Deflater;
-import java.util.zip.ZipEntry;
-import java.util.zip.ZipOutputStream;
 
 /**
  * 一個錄製檔：錄製中是資料夾 {@code recordings/<UUID>/.<名稱>.recording/}，
@@ -117,8 +114,8 @@ public final class RecordingFile {
             : Log.message("replay-name", "{player} {time}", "player", this.playerName, "time", time);
     }
 
-    /** 寫入 pmonitor.json（錄製資訊，Flashback 會忽略這個檔案）。 */
-    public void writeInfo(Status status, int ticks, long start, long end) throws IOException {
+    /** pmonitor.json 的內容（錄製資訊，Flashback 會忽略這個檔案）。 */
+    public byte[] info(Status status, int ticks, long start, long end) {
         JsonObject o = new JsonObject();
         o.addProperty("uuid", this.uuid.toString());
         o.addProperty("player", this.playerName);
@@ -133,14 +130,26 @@ public final class RecordingFile {
         o.addProperty("mc_version", this.mcVersion);
         o.addProperty("data_version", this.dataVersion);
         o.addProperty("protocol_version", this.protocolVersion);
+        return GSON.toJson(o).getBytes(StandardCharsets.UTF_8);
+    }
+
+    /** 寫入 pmonitor.json。 */
+    public void writeInfo(Status status, int ticks, long start, long end) throws IOException {
         Path tmp = this.workDir.resolve(INFO_ENTRY + ".tmp");
-        Files.writeString(tmp, GSON.toJson(o), StandardCharsets.UTF_8);
+        Files.write(tmp, info(status, ticks, start, end));
         Files.move(tmp, this.workDir.resolve(INFO_ENTRY), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
     }
 
-    /** 把工作資料夾壓縮成 zip，成功後刪除工作資料夾。 */
-    public void finish() throws IOException {
+    /** 把已經壓縮好的內容組成 zip，成功後刪除工作資料夾。 */
+    void finish(List<ZipAssembler.Entry> entries) throws IOException {
         Path tmp = this.playerDir.resolve(this.baseName + ".zip.tmp");
+        ZipAssembler.write(tmp, entries);
+        Files.move(tmp, this.zipFile, StandardCopyOption.REPLACE_EXISTING);
+        deleteRecursively(this.workDir);
+    }
+
+    /** 把工作資料夾裡的檔案組成 zip（修復時使用；尚未壓縮的檔案會先壓縮）。 */
+    void finishFromDisk() throws IOException {
         List<Path> files = new ArrayList<>();
         try (Stream<Path> walk = Files.walk(this.workDir)) {
             walk.filter(Files::isRegularFile)
@@ -151,18 +160,29 @@ public final class RecordingFile {
         // metadata.json 放第一個
         files.sort(Comparator.comparing((Path p) -> !p.getFileName().toString().equals("metadata.json"))
             .thenComparing(Path::toString));
-        try (OutputStream os = new BufferedOutputStream(Files.newOutputStream(tmp), 1 << 16);
-             ZipOutputStream zip = new ZipOutputStream(os)) {
-            zip.setLevel(Deflater.BEST_SPEED);
-            for (Path f : files) {
-                String entry = this.workDir.relativize(f).toString().replace('\\', '/');
-                zip.putNextEntry(new ZipEntry(entry));
-                Files.copy(f, zip);
-                zip.closeEntry();
+        List<ZipAssembler.Entry> entries = new ArrayList<>();
+        for (Path f : files) {
+            String entry = this.workDir.relativize(f).toString().replace('\\', '/');
+            if (entry.endsWith(".json")) {
+                entries.add(ZipAssembler.Entry.stored(entry, Files.readAllBytes(f)));
+            } else if (entry.endsWith(PackedFile.SUFFIX)) {
+                entries.add(Recovery.measure(f, entry.substring(0, entry.length() - PackedFile.SUFFIX.length())));
+            } else {
+                PackedFile packed = new PackedFile(f.resolveSibling(f.getFileName() + PackedFile.SUFFIX), entry, Deflater.BEST_SPEED);
+                try (InputStream in = Files.newInputStream(f)) {
+                    byte[] b = new byte[1 << 16];
+                    int n;
+                    while ((n = in.read(b)) > 0) {
+                        packed.write(b, 0, n);
+                    }
+                    packed.finish();
+                } finally {
+                    packed.abort();
+                }
+                entries.add(packed.entry());
             }
         }
-        Files.move(tmp, this.zipFile, StandardCopyOption.REPLACE_EXISTING);
-        deleteRecursively(this.workDir);
+        finish(entries);
     }
 
     public static void deleteRecursively(Path dir) throws IOException {

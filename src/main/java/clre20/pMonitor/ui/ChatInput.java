@@ -1,14 +1,14 @@
 package clre20.pMonitor.ui;
 
 import clre20.pMonitor.PMonitor;
+import clre20.pMonitor.util.Tasks;
 import io.papermc.paper.event.player.AsyncChatEvent;
+import io.papermc.paper.threadedregions.scheduler.ScheduledTask;
 import net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer;
-import org.bukkit.Bukkit;
 import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
-import org.bukkit.scheduler.BukkitTask;
 
 import java.util.Map;
 import java.util.UUID;
@@ -18,7 +18,7 @@ import java.util.function.Consumer;
 /** 用聊天室輸入文字：逾時或輸入「取消」時回到原本的介面。 */
 public final class ChatInput implements Listener {
 
-    private record Request(Consumer<String> onInput, Runnable onCancel, BukkitTask timeout) {
+    private record Request(Consumer<String> onInput, Runnable onCancel, ScheduledTask timeout) {
     }
 
     private final PMonitor plugin;
@@ -37,11 +37,10 @@ public final class ChatInput implements Listener {
         cancel(player);
         int seconds = this.plugin.config().inputTimeout;
         java.util.UUID id = player.getUniqueId();
-        BukkitTask timeout = Bukkit.getScheduler().runTaskLater(this.plugin, () -> {
+        ScheduledTask timeout = Tasks.playerLater(this.plugin, player, () -> {
             Request r = this.requests.remove(id);
-            Player p = Bukkit.getPlayer(id);
-            if (r != null && p != null) {
-                this.plugin.messages().send(p, "input-timeout");
+            if (r != null) {
+                this.plugin.messages().send(player, "input-timeout");
                 r.onCancel.run();
             }
         }, seconds * 20L);
@@ -52,7 +51,7 @@ public final class ChatInput implements Listener {
 
     public void cancel(Player player) {
         Request r = this.requests.remove(player.getUniqueId());
-        if (r != null) {
+        if (r != null && r.timeout != null) {
             r.timeout.cancel();
         }
     }
@@ -65,12 +64,14 @@ public final class ChatInput implements Listener {
         }
         event.setCancelled(true);
         String text = clean(PlainTextComponentSerializer.plainText().serialize(event.message()));
-        Bukkit.getScheduler().runTask(this.plugin, () -> {
+        Tasks.player(this.plugin, player, () -> {
             Request r = this.requests.remove(player.getUniqueId());
             if (r == null || !player.isOnline()) {
                 return;
             }
-            r.timeout.cancel();
+            if (r.timeout != null) {
+                r.timeout.cancel();
+            }
             if (text.equalsIgnoreCase(this.plugin.config().cancelWord)) {
                 this.plugin.messages().send(player, "input-cancelled");
                 r.onCancel.run();

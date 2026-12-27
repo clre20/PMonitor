@@ -88,6 +88,19 @@ public final class ConfigFiles {
         return current;
     }
 
+    /** 修改單一設定並寫回檔案（保留註解與其他設定）。 */
+    public static synchronized void set(JavaPlugin plugin, String name, String path, Object value) {
+        File file = new File(plugin.getDataFolder(), name);
+        YamlConfiguration yaml = new YamlConfiguration();
+        try {
+            yaml.load(file);
+            yaml.set(path, value);
+            yaml.save(file);
+        } catch (IOException | InvalidConfigurationException e) {
+            plugin.getLogger().warning(clre20.pMonitor.config.ConsoleText.t("yaml-update-failed", "file", name, "reason", e.getMessage()));
+        }
+    }
+
     /** 插件內建的舊版預設檔（legacy/messages-v1.yml …），用來判斷使用者有沒有改過某個值。 */
     private static List<YamlConfiguration> legacyDefaults(JavaPlugin plugin, String name, int currentVersion) {
         List<YamlConfiguration> out = new ArrayList<>();

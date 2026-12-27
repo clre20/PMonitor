@@ -1,6 +1,7 @@
 package clre20.pMonitor.ui;
 
 import clre20.pMonitor.PMonitor;
+import clre20.pMonitor.command.PMonitorCommand;
 import clre20.pMonitor.data.PlayerDataStore;
 import clre20.pMonitor.record.Recorder;
 import clre20.pMonitor.util.Fmt;
@@ -40,7 +41,7 @@ public final class MainMenu extends Menu {
         if (System.currentTimeMillis() - offlineBuilt < OFFLINE_TTL_MS || !OFFLINE_LOADING.compareAndSet(false, true)) {
             return;
         }
-        Bukkit.getScheduler().runTaskAsynchronously(plugin, () -> {
+        clre20.pMonitor.util.Tasks.async(plugin, () -> {
             try {
                 List<Entry> out = new ArrayList<>();
                 for (OfflinePlayer op : Bukkit.getOfflinePlayers()) {
@@ -148,7 +149,12 @@ public final class MainMenu extends Menu {
         }
         this.inventory.setItem(49, item(Material.CHEST, "gui.all-files.name", "gui.all-files.lore",
             "count", this.plugin.index().all().size() + this.plugin.recordings().activeRecorders().size(), "size", Fmt.size(used)));
+        this.inventory.setItem(50, item(c.autoRecordAll ? Material.REPEATER : Material.COMPARATOR, "gui.auto-all.name", "gui.auto-all.lore",
+            "state", msg().raw(c.autoRecordAll ? "gui.enabled" : "gui.disabled")));
         this.inventory.setItem(51, item(Material.BARRIER, "gui.close", null));
+        if (this.viewer.hasPermission("pmonitor.status")) {
+            this.inventory.setItem(52, item(Material.CLOCK, "gui.perf.name", "gui.perf.lore", PMonitorCommand.perf(this.plugin)));
+        }
     }
 
     private String sizeOrNone(long bytes) {
@@ -158,7 +164,7 @@ public final class MainMenu extends Menu {
     private ItemStack headFor(Entry e) {
         ItemStack head = this.plugin.heads().head(e.uuid, e.name);
         PlayerDataStore.Entry data = this.plugin.playerData().get(e.uuid);
-        boolean auto = data != null && data.autoRecord;
+        boolean auto = this.plugin.config().autoRecordAll || data != null && data.autoRecord;
         String lastSeen = e.online ? msg().raw("gui.online-now") : (e.lastSeen > 0 ? Fmt.dateTime(e.lastSeen) : "-");
         return named(head,
             msg().item(e.online ? "gui.player.name-online" : "gui.player.name-offline", "player", e.name),
@@ -238,6 +244,15 @@ public final class MainMenu extends Menu {
                 if (require("pmonitor.list")) {
                     playClick();
                     new FileListMenu(this.plugin, this.viewer, this, null, null).open();
+                }
+            }
+            case 50 -> {
+                if (require("pmonitor.auto")) {
+                    boolean on = !this.plugin.config().autoRecordAll;
+                    this.plugin.setAutoRecordAll(on);
+                    playSuccess();
+                    msg().send(this.viewer, on ? "auto-all-on" : "auto-all-off");
+                    render();
                 }
             }
             case 51 -> {

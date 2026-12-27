@@ -25,6 +25,21 @@ public final class PacketClasses {
         BUNDLE
     }
 
+    /** ClientState 要做的事；一般封包是 NONE。 */
+    public enum Op {
+        NONE, LOGIN, RESPAWN, START_CONFIGURATION, CHUNK, FORGET_CHUNK, ADD_ENTITY, REMOVE_ENTITIES, ENTITY_DATA, EQUIPMENT,
+        PASSENGERS, TELEPORT, POSITION_SYNC, MOVE, ROTATE_HEAD, MOTION, ATTRIBUTES, LINK, BOSS, TAB_LIST, INFO_UPDATE, INFO_REMOVE,
+        TEAM, OBJECTIVE, DISPLAY_OBJECTIVE, SCORE, RESET_SCORE, TIME, DIFFICULTY, DEFAULT_SPAWN, SERVER_DATA, INIT_BORDER, BORDER,
+        GAME_EVENT, PACK_PUSH, PACK_POP, HEALTH, EXPERIENCE, UPDATE_EFFECT, REMOVE_EFFECT, MAP, BUNDLE
+    }
+
+    /** 會改變區塊內容的封包（快照要用的區塊變化紀錄）。 */
+    public enum BlockChange { NONE, BLOCK, SECTION, BLOCK_ENTITY, LIGHT, BIOMES }
+
+    /** 一種封包的處理方式。 */
+    public record Info(Kind kind, Op op, BlockChange change) {
+    }
+
     private static final String GAME = "net.minecraft.network.protocol.game.";
     private static final String COMMON = "net.minecraft.network.protocol.common.";
 
@@ -101,6 +116,8 @@ public final class PacketClasses {
     );
 
     private final Map<Class<?>, Kind> kinds = new HashMap<>();
+    private final Map<Class<?>, Op> ops = new HashMap<>();
+    private final Map<Class<?>, BlockChange> changes = new HashMap<>();
 
     public final Class<?> packet;
     public final Class<?> bundle;
@@ -118,6 +135,9 @@ public final class PacketClasses {
     public final Class<?> positionSync;
     public final Class<?> moveEntity;
     public final Class<?> rotateHead;
+    public final Class<?> setMotion;
+    public final Class<?> updateAttributes;
+    public final Class<?> entityLink;
     public final Class<?> bossEvent;
     public final Class<?> tabList;
     public final Class<?> playerInfoUpdate;
@@ -163,6 +183,9 @@ public final class PacketClasses {
         this.positionSync = Ref.cls(GAME + "ClientboundEntityPositionSyncPacket");
         this.moveEntity = Ref.cls(GAME + "ClientboundMoveEntityPacket");
         this.rotateHead = Ref.cls(GAME + "ClientboundRotateHeadPacket");
+        this.setMotion = Ref.cls(GAME + "ClientboundSetEntityMotionPacket");
+        this.updateAttributes = Ref.cls(GAME + "ClientboundUpdateAttributesPacket");
+        this.entityLink = Ref.cls(GAME + "ClientboundSetEntityLinkPacket");
         this.bossEvent = Ref.cls(GAME + "ClientboundBossEventPacket");
         this.tabList = Ref.cls(GAME + "ClientboundTabListPacket");
         this.playerInfoUpdate = Ref.cls(GAME + "ClientboundPlayerInfoUpdatePacket");
@@ -213,6 +236,51 @@ public final class PacketClasses {
         this.kinds.put(this.bundle, Kind.BUNDLE);
         // 這些封包另外處理（重新進入遊戲時會重新建立快照）
         this.kinds.put(this.login, Kind.DROP);
+        // 位置一律由 ActionMoveEntities 記錄，同步封包只是重複
+        this.kinds.put(this.positionSync, Kind.DROP);
+
+        Object[][] ops = {
+            {this.login, Op.LOGIN}, {this.respawn, Op.RESPAWN}, {this.startConfiguration, Op.START_CONFIGURATION},
+            {this.chunkWithLight, Op.CHUNK}, {this.forgetChunk, Op.FORGET_CHUNK}, {this.addEntity, Op.ADD_ENTITY},
+            {this.removeEntities, Op.REMOVE_ENTITIES}, {this.setEntityData, Op.ENTITY_DATA}, {this.setEquipment, Op.EQUIPMENT},
+            {this.setPassengers, Op.PASSENGERS}, {this.teleportEntity, Op.TELEPORT}, {this.positionSync, Op.POSITION_SYNC},
+            {this.rotateHead, Op.ROTATE_HEAD}, {this.setMotion, Op.MOTION}, {this.updateAttributes, Op.ATTRIBUTES},
+            {this.entityLink, Op.LINK}, {this.bossEvent, Op.BOSS}, {this.tabList, Op.TAB_LIST},
+            {this.playerInfoUpdate, Op.INFO_UPDATE}, {this.playerInfoRemove, Op.INFO_REMOVE}, {this.setPlayerTeam, Op.TEAM},
+            {this.setObjective, Op.OBJECTIVE}, {this.setDisplayObjective, Op.DISPLAY_OBJECTIVE}, {this.setScore, Op.SCORE},
+            {this.resetScore, Op.RESET_SCORE}, {this.setTime, Op.TIME}, {this.changeDifficulty, Op.DIFFICULTY},
+            {this.setDefaultSpawn, Op.DEFAULT_SPAWN}, {this.serverData, Op.SERVER_DATA}, {this.initializeBorder, Op.INIT_BORDER},
+            {this.gameEvent, Op.GAME_EVENT}, {this.resourcePackPush, Op.PACK_PUSH}, {this.resourcePackPop, Op.PACK_POP},
+            {this.setHealth, Op.HEALTH}, {this.setExperience, Op.EXPERIENCE}, {this.updateMobEffect, Op.UPDATE_EFFECT},
+            {this.removeMobEffect, Op.REMOVE_EFFECT}, {this.mapItemData, Op.MAP}, {this.bundle, Op.BUNDLE}
+        };
+        for (Object[] o : ops) {
+            this.ops.put((Class<?>) o[0], (Op) o[1]);
+        }
+        for (Class<?> c : this.borderOps) {
+            this.ops.put(c, Op.BORDER);
+        }
+        this.changes.put(Ref.cls(GAME + "ClientboundBlockUpdatePacket"), BlockChange.BLOCK);
+        this.changes.put(Ref.cls(GAME + "ClientboundSectionBlocksUpdatePacket"), BlockChange.SECTION);
+        this.changes.put(Ref.cls(GAME + "ClientboundBlockEntityDataPacket"), BlockChange.BLOCK_ENTITY);
+        this.changes.put(Ref.cls(GAME + "ClientboundLightUpdatePacket"), BlockChange.LIGHT);
+        this.changes.put(Ref.cls(GAME + "ClientboundChunksBiomesPacket"), BlockChange.BIOMES);
+    }
+
+    /** 每個封包都會查一次，用 ClassValue 讓查詢幾乎不花時間。 */
+    private final ClassValue<Info> infos = new ClassValue<>() {
+        @Override
+        protected Info computeValue(Class<?> c) {
+            Op op = PacketClasses.this.ops.get(c);
+            if (op == null) {
+                op = PacketClasses.this.moveEntity.isAssignableFrom(c) ? Op.MOVE : Op.NONE;
+            }
+            return new Info(kind(c), op, PacketClasses.this.changes.getOrDefault(c, BlockChange.NONE));
+        }
+    };
+
+    public Info info(Class<?> packetClass) {
+        return this.infos.get(packetClass);
     }
 
     public Kind kind(Class<?> packetClass) {
@@ -222,9 +290,5 @@ public final class PacketClasses {
         }
         // ClientboundMoveEntityPacket 的子類別等：一律略過
         return Kind.DROP;
-    }
-
-    public boolean isMoveEntity(Class<?> packetClass) {
-        return this.moveEntity.isAssignableFrom(packetClass);
     }
 }

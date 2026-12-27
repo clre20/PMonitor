@@ -89,6 +89,22 @@ public final class FlashbackFormat {
         buf.writeLong(uuid.getLeastSignificantBits());
     }
 
+    /** 「引用已存的區塊」動作。 */
+    public static void writeChunkRef(ByteBuf buf, int index) {
+        writeVarInt(buf, LEVEL_CHUNK_CACHED);
+        buf.writeInt(varIntSize(index));
+        writeVarInt(buf, index);
+    }
+
+    public static int varIntSize(int value) {
+        int n = 1;
+        while ((value & ~0x7F) != 0) {
+            value >>>= 7;
+            n++;
+        }
+        return n;
+    }
+
     /** 每段檔案的檔頭（MAGIC 與動作名稱表）。 */
     public static void writeHeader(ByteBuf buf) {
         buf.writeInt(MAGIC);

@@ -114,6 +114,7 @@ public final class Nms {
     private final Ref.Invoker gameTypeId;
     private final Ref.Invoker playerInventory;
     private final Ref.Invoker inventoryGetItem;
+    private final Ref.Getter inventoryTimesChanged;
     private final Ref.Invoker itemCopy;
     private final Ref.Invoker itemMatches;
     private final Object[] equipmentSlots;
@@ -259,6 +260,7 @@ public final class Nms {
         this.playerInventory = Ref.invoker(playerClass, "getInventory");
         Class<?> inventory = Ref.cls("net.minecraft.world.entity.player.Inventory");
         this.inventoryGetItem = Ref.invoker(inventory, "getItem", int.class);
+        this.inventoryTimesChanged = Ref.getter(inventory, "timesChanged");
         Class<?> itemStack = Ref.cls("net.minecraft.world.item.ItemStack");
         this.itemCopy = Ref.invoker(itemStack, "copy");
         this.itemMatches = Ref.invoker(itemStack, "matches", itemStack, itemStack);
@@ -370,22 +372,36 @@ public final class Nms {
         }
     }
 
+    /** 直接編碼到目標緩衝區的尾端；失敗時由呼叫端把寫入位置退回去。 */
+    public void encodeTo(Object codec, ByteBuf target, Object packet) {
+        this.streamEncode.run2(codec, target, packet);
+    }
+
     // ================================================================ 設定階段（快照用）
 
     /** 產生快照用的設定階段封包：功能旗標、完整註冊表、標籤。 */
     /** 設定階段封包的快取：註冊表內容只有在重新載入資料包時才會變（見 {@link #clearConfigurationCache()}）。 */
-    private volatile List<Object> configurationCache;
+    private volatile List<byte[]> configurationCache;
 
     public void clearConfigurationCache() {
         this.configurationCache = null;
     }
 
-    /** 快照用的設定階段封包（快取）；封包內容不會被修改，可以重複寫入多個錄製檔。 */
-    public List<Object> configurationPackets() {
-        List<Object> cached = this.configurationCache;
+    /** 快照用的設定階段封包（已編碼、快取）；內容不會被修改，全部錄製共用。 */
+    public List<byte[]> configurationPackets() {
+        List<byte[]> cached = this.configurationCache;
         if (cached == null) {
-            cached = List.copyOf(buildConfigurationPackets());
-            this.configurationCache = cached;
+            synchronized (this) {
+                cached = this.configurationCache;
+                if (cached == null) {
+                    List<byte[]> out = new ArrayList<>();
+                    for (Object p : buildConfigurationPackets()) {
+                        out.add(encode(this.configCodec, p));
+                    }
+                    cached = List.copyOf(out);
+                    this.configurationCache = cached;
+                }
+            }
         }
         return cached;
     }
@@ -577,6 +593,11 @@ public final class Nms {
 
     public Object hotbarItem(Object serverPlayer, int slot) {
         return this.inventoryGetItem.call(this.playerInventory.call(serverPlayer), slot);
+    }
+
+    /** 背包變動計數：沒變就不必逐格比對。 */
+    public int inventoryChanges(Object serverPlayer) {
+        return (int) this.inventoryTimesChanged.get(this.playerInventory.call(serverPlayer));
     }
 
     public Object copyItem(Object stack) {

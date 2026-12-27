@@ -8,6 +8,7 @@ import clre20.pMonitor.record.RecordingManager;
 import clre20.pMonitor.ui.FileActions;
 import clre20.pMonitor.ui.FileEntry;
 import clre20.pMonitor.util.Fmt;
+import clre20.pMonitor.util.Perf;
 import org.bukkit.Bukkit;
 import org.bukkit.OfflinePlayer;
 import org.bukkit.command.Command;
@@ -16,13 +17,13 @@ import org.bukkit.command.TabExecutor;
 import org.bukkit.entity.Player;
 
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 
 /** /pmonitor（別名 /cpm） */
 public final class PMonitorCommand implements TabExecutor {
@@ -35,7 +36,9 @@ public final class PMonitorCommand implements TabExecutor {
         new Sub("version", "pmonitor.version", "help.version"),
         new Sub("start", "pmonitor.start", "help.start"),
         new Sub("stop", "pmonitor.stop", "help.stop"),
+        new Sub("auto", "pmonitor.auto", "help.auto"),
         new Sub("status", "pmonitor.status", "help.status"),
+        new Sub("perf", "pmonitor.status", "help.perf"),
         new Sub("list", "pmonitor.list", "help.list"),
         new Sub("download", "pmonitor.download", "help.download"),
         new Sub("delete", "pmonitor.delete", "help.delete"),
@@ -46,7 +49,7 @@ public final class PMonitorCommand implements TabExecutor {
     }
 
     private final PMonitor plugin;
-    private final Map<UUID, PendingDelete> pendingDeletes = new HashMap<>();
+    private final Map<UUID, PendingDelete> pendingDeletes = new ConcurrentHashMap<>();
 
     public PMonitorCommand(PMonitor plugin) {
         this.plugin = plugin;
@@ -90,7 +93,9 @@ public final class PMonitorCommand implements TabExecutor {
             case "version" -> this.plugin.updateNotifier().showTo(sender);
             case "start" -> start(sender, label, args);
             case "stop" -> stop(sender, label, args);
+            case "auto" -> auto(sender, label, args);
             case "status" -> status(sender);
+            case "perf" -> msg().sendPlain(sender, "perf", perf(this.plugin));
             case "list" -> list(sender, args);
             case "download" -> download(sender, label, args);
             case "delete" -> delete(sender, label, args);
@@ -129,16 +134,17 @@ public final class PMonitorCommand implements TabExecutor {
         Player online = Bukkit.getPlayerExact(args[1]);
         RecordingManager rm = this.plugin.recordings();
         if (online != null) {
-            RecordingManager.StartResult r = rm.start(online);
-            switch (r) {
-                case STARTED -> msg().send(sender, "record-started", "player", online.getName());
-                case WAITING -> msg().send(sender, "record-waiting", "player", online.getName());
-                case ALREADY_RECORDING -> msg().send(sender, "record-already", "player", online.getName());
-                case BLOCKED -> msg().send(sender, "record-blocked-storage", "used", Fmt.size(this.plugin.storage().usedBytes()),
-                    "limit", Fmt.size(this.plugin.config().stopSizeBytes));
-                case UNAVAILABLE -> msg().send(sender, "record-unavailable", "reason", String.valueOf(this.plugin.nmsError()));
-                default -> msg().send(sender, "record-start-failed", "player", online.getName());
-            }
+            rm.start(online, r -> {
+                switch (r) {
+                    case STARTED -> msg().send(sender, "record-started", "player", online.getName());
+                    case WAITING -> msg().send(sender, "record-waiting", "player", online.getName());
+                    case ALREADY_RECORDING -> msg().send(sender, "record-already", "player", online.getName());
+                    case BLOCKED -> msg().send(sender, "record-blocked-storage", "used", Fmt.size(this.plugin.storage().usedBytes()),
+                        "limit", Fmt.size(this.plugin.config().stopSizeBytes));
+                    case UNAVAILABLE -> msg().send(sender, "record-unavailable", "reason", String.valueOf(this.plugin.nmsError()));
+                    default -> msg().send(sender, "record-start-failed", "player", online.getName());
+                }
+            });
             return;
         }
         Known known = findKnown(args[1]);
@@ -191,6 +197,49 @@ public final class PMonitorCommand implements TabExecutor {
         }
     }
 
+    /** /cpm auto <玩家|all> [on|off]：每次進服自動錄製。 */
+    private void auto(CommandSender sender, String label, String[] args) {
+        Boolean wanted = args.length < 3 ? null : args[2].equalsIgnoreCase("on") ? Boolean.TRUE : args[2].equalsIgnoreCase("off") ? Boolean.FALSE : null;
+        if (args.length < 2 || args.length >= 3 && wanted == null) {
+            msg().send(sender, "usage", "usage", msg().raw("help.auto", "label", label));
+            return;
+        }
+        if (args[1].equalsIgnoreCase("all")) {
+            boolean on = wanted != null ? wanted : !this.plugin.config().autoRecordAll;
+            this.plugin.setAutoRecordAll(on);
+            msg().send(sender, on ? "auto-all-on" : "auto-all-off");
+            return;
+        }
+        Known known = findKnown(args[1]);
+        if (known == null) {
+            msg().send(sender, "unknown-player", "player", args[1]);
+            return;
+        }
+        PlayerDataStore.Entry data = this.plugin.playerData().getOrCreate(known.uuid, known.name);
+        data.autoRecord = wanted != null ? wanted : !data.autoRecord;
+        this.plugin.playerData().save(data);
+        msg().send(sender, data.autoRecord ? "auto-on" : "auto-off", "player", known.name);
+    }
+
+    /** 效能數字（/cpm perf 與主介面共用）。 */
+    public static Object[] perf(PMonitor plugin) {
+        Perf.Snapshot p = Perf.snapshot();
+        RecordingManager rm = plugin.recordings();
+        int count = rm.activeRecorders().size();
+        double perHour = p.packedPerSecond() * 3600;
+        return new Object[]{
+            "count", count,
+            "tick", String.format(Locale.ROOT, "%.3f", p.tickMs() / 20),
+            "tick-player", String.format(Locale.ROOT, "%.4f", count == 0 ? 0 : p.tickMs() / 20 / count),
+            "max", String.format(Locale.ROOT, "%.2f", p.maxTickMs()),
+            "network", String.format(Locale.ROOT, "%.2f", p.networkMs() / 10),
+            "writer", String.format(Locale.ROOT, "%.2f", p.writerMs() / 10),
+            "hour", Fmt.size((long) perHour),
+            "hour-player", Fmt.size((long) (count == 0 ? 0 : perHour / count)),
+            "backlog", Fmt.size(rm.backlogBytes())
+        };
+    }
+
     private void status(CommandSender sender) {
         msg().sendPlain(sender, "status-header");
         RecordingManager rm = this.plugin.recordings();
@@ -215,6 +264,10 @@ public final class PMonitorCommand implements TabExecutor {
                 msg().sendPlain(sender, "status-auto-line", "player", e.name);
                 lines++;
             }
+        }
+        if (this.plugin.config().autoRecordAll) {
+            msg().sendPlain(sender, "status-auto-all-line");
+            lines++;
         }
         if (lines == 0) {
             msg().sendPlain(sender, "status-none");
@@ -348,7 +401,7 @@ public final class PMonitorCommand implements TabExecutor {
                 return out;
             }
             switch (sub) {
-                case "start", "stop", "list" -> {
+                case "start", "stop", "list", "auto" -> {
                     Set<String> names = new LinkedHashSet<>();
                     for (Player p : Bukkit.getOnlinePlayers()) {
                         names.add(p.getName());
@@ -366,6 +419,9 @@ public final class PMonitorCommand implements TabExecutor {
                             names.add(e.name);
                         }
                     }
+                    if (sub.equals("auto")) {
+                        out.add("all");
+                    }
                     out.addAll(names);
                 }
                 case "download", "delete" -> {
@@ -379,6 +435,9 @@ public final class PMonitorCommand implements TabExecutor {
                 }
             }
             return filter(out, args[1]);
+        }
+        if (args.length == 3 && args[0].equalsIgnoreCase("auto") && sender.hasPermission("pmonitor.auto")) {
+            return filter(List.of("on", "off"), args[2]);
         }
         return out;
     }

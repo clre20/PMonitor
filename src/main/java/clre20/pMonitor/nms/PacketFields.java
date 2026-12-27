@@ -64,7 +64,19 @@ public final class PacketFields {
     private final Ref.Getter moveYa;
     private final Ref.Getter moveZa;
     private final Ref.Getter moveDelta;      // 26.2 起
-    private final Ref.Invoker deltaDecode;
+    private final Class<?> linearDelta;
+    private final Ref.Getter linearX;
+    private final Ref.Getter linearY;
+    private final Ref.Getter linearZ;
+    private final Ref.Getter deltaSteps;
+    private final Ref.Getter stepX;
+    private final Ref.Getter stepY;
+    private final Ref.Getter stepZ;
+    private final Ref.Getter motionId;
+    private final Ref.Getter attributesEntity;
+    private final Ref.Getter attributesList;
+    private final Ref.Getter attributeHolder;
+    private final Ref.Getter linkSource;
     private final Ref.Getter moveYRot;
     private final Ref.Getter moveXRot;
     private final Ref.Getter moveHasPos;
@@ -72,9 +84,6 @@ public final class PacketFields {
     private final Ref.Getter moveOnGround;
     private final Ref.Getter headId;
     private final Ref.Getter headRot;
-    private final Class<?> vecDeltaCodec;
-    private final Ref.Getter codecBase;
-    private final Constructor<?> vec3Ctor;
     private final Ref.Getter vecX;
     private final Ref.Getter vecY;
     private final Ref.Getter vecZ;
@@ -177,21 +186,28 @@ public final class PacketFields {
             this.pathEnd = Ref.invoker(Ref.cls("net.minecraft.world.entity.PositionPath"), "endPosition");
         }
         this.moveId = Ref.getter(p.moveEntity, "entityId");
-        this.vecDeltaCodec = Ref.cls("net.minecraft.network.protocol.game.VecDeltaCodec");
-        this.codecBase = Ref.getter(this.vecDeltaCodec, "base");
         if (Ref.fieldOrNull(p.moveEntity, "xa") != null) {
             this.moveXa = Ref.getter(p.moveEntity, "xa");
             this.moveYa = Ref.getter(p.moveEntity, "ya");
             this.moveZa = Ref.getter(p.moveEntity, "za");
             this.moveDelta = null;
-            this.deltaDecode = null;
+            this.linearDelta = null;
+            this.linearX = this.linearY = this.linearZ = this.deltaSteps = this.stepX = this.stepY = this.stepZ = null;
         } else {
             this.moveXa = null;
             this.moveYa = null;
             this.moveZa = null;
             this.moveDelta = Ref.getter(p.moveEntity, "delta");
-            Class<?> vecDelta = Ref.cls("net.minecraft.network.protocol.game.VecDelta");
-            this.deltaDecode = Ref.invoker(vecDelta, "decode", this.vecDeltaCodec);
+            String vecDelta = "net.minecraft.network.protocol.game.VecDelta";
+            this.linearDelta = Ref.cls(vecDelta + "$Linear");
+            this.linearX = Ref.getter(this.linearDelta, "xa");
+            this.linearY = Ref.getter(this.linearDelta, "ya");
+            this.linearZ = Ref.getter(this.linearDelta, "za");
+            this.deltaSteps = Ref.getter(Ref.cls(vecDelta + "$Stepped"), "steps");
+            Class<?> step = Ref.cls(vecDelta + "$Stepped$DeltaStep");
+            this.stepX = Ref.getter(step, "xa");
+            this.stepY = Ref.getter(step, "ya");
+            this.stepZ = Ref.getter(step, "za");
         }
         this.moveYRot = Ref.getter(p.moveEntity, "yRot");
         this.moveXRot = Ref.getter(p.moveEntity, "xRot");
@@ -201,7 +217,11 @@ public final class PacketFields {
         this.headId = Ref.getter(p.rotateHead, "entityId");
         this.headRot = Ref.getter(p.rotateHead, "yHeadRot");
         Class<?> vec3 = Ref.cls("net.minecraft.world.phys.Vec3");
-        this.vec3Ctor = Ref.ctor(vec3, double.class, double.class, double.class);
+        this.motionId = Ref.getter(p.setMotion, "id");
+        this.attributesEntity = Ref.getter(p.updateAttributes, "entityId");
+        this.attributesList = Ref.getter(p.updateAttributes, "attributes");
+        this.attributeHolder = Ref.getter(Ref.cls("net.minecraft.network.protocol.game.ClientboundUpdateAttributesPacket$AttributeSnapshot"), "attribute");
+        this.linkSource = Ref.getter(p.entityLink, "sourceId");
         this.vecX = Ref.getter(vec3, "x");
         this.vecY = Ref.getter(vec3, "y");
         this.vecZ = Ref.getter(vec3, "z");
@@ -430,22 +450,17 @@ public final class PacketFields {
     public boolean applyMove(Object pk, double[] pos) {
         if ((boolean) this.moveHasPos.get(pk)) {
             if (this.moveXa != null) {
-                pos[0] = decodeDelta(pos[0], (short) this.moveXa.get(pk));
-                pos[1] = decodeDelta(pos[1], (short) this.moveYa.get(pk));
-                pos[2] = decodeDelta(pos[2], (short) this.moveZa.get(pk));
+                step(pos, (short) this.moveXa.get(pk), (short) this.moveYa.get(pk), (short) this.moveZa.get(pk));
             } else {
-                Object codec;
-                try {
-                    codec = this.vecDeltaCodec.getDeclaredConstructor().newInstance();
-                } catch (ReflectiveOperationException e) {
-                    throw new NmsException(clre20.pMonitor.config.ConsoleText.t("nms-vec-codec"));
+                Object delta = this.moveDelta.get(pk);
+                if (delta.getClass() == this.linearDelta) {
+                    step(pos, (short) this.linearX.get(delta), (short) this.linearY.get(delta), (short) this.linearZ.get(delta));
+                } else {
+                    // 一個封包分成幾段移動：最後停在全部加起來的位置
+                    for (Object st : (List<?>) this.deltaSteps.get(delta)) {
+                        step(pos, (short) this.stepX.get(st), (short) this.stepY.get(st), (short) this.stepZ.get(st));
+                    }
                 }
-                Ref.write(codec, "base", Ref.construct(this.vec3Ctor, pos[0], pos[1], pos[2]));
-                Object path = this.deltaDecode.call(this.moveDelta.get(pk), codec);
-                Object end = Ref.call(path, "endPosition");
-                pos[0] = (double) this.vecX.get(end);
-                pos[1] = (double) this.vecY.get(end);
-                pos[2] = (double) this.vecZ.get(end);
             }
         }
         if ((boolean) this.moveHasRot.get(pk)) {
@@ -453,6 +468,34 @@ public final class PacketFields {
             pos[4] = byteToDeg((byte) this.moveXRot.get(pk));
         }
         return (boolean) this.moveOnGround.get(pk);
+    }
+
+    private static void step(double[] pos, short x, short y, short z) {
+        pos[0] = decodeDelta(pos[0], x);
+        pos[1] = decodeDelta(pos[1], y);
+        pos[2] = decodeDelta(pos[2], z);
+    }
+
+    public int motionId(Object pk) {
+        return (int) this.motionId.get(pk);
+    }
+
+    public int attributesEntity(Object pk) {
+        return (int) this.attributesEntity.get(pk);
+    }
+
+    /** 這個封包更新了哪些屬性。 */
+    public List<Object> attributeKeys(Object pk) {
+        List<?> list = (List<?>) this.attributesList.get(pk);
+        List<Object> out = new ArrayList<>(list.size());
+        for (Object a : list) {
+            out.add(this.attributeHolder.get(a));
+        }
+        return out;
+    }
+
+    public int linkSource(Object pk) {
+        return (int) this.linkSource.get(pk);
     }
 
     private static double decodeDelta(double base, short delta) {

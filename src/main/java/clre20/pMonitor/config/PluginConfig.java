@@ -17,6 +17,10 @@ public final class PluginConfig {
     public final int maxDurationMinutes;
     public final long maxFileSizeBytes;
     public final boolean recordOwnBlockEffects;
+    public final boolean autoRecordAll;
+    public final int writerThreads;
+    public final int compressionLevel;
+    public final boolean deleteOldest;
     public final int retentionDays;
     public final long warnSizeBytes;
     public final long stopSizeBytes;
@@ -39,6 +43,10 @@ public final class PluginConfig {
         this.maxDurationMinutes = Math.max(0, c.getInt("recording.max-duration-minutes", 120));
         this.maxFileSizeBytes = Math.max(0, c.getLong("recording.max-file-size-mb", 1024)) * 1024L * 1024L;
         this.recordOwnBlockEffects = c.getBoolean("recording.record-own-block-effects", true);
+        this.autoRecordAll = c.getBoolean("recording.auto-record-all", false);
+        this.writerThreads = Math.max(0, Math.min(4, c.getInt("performance.writer-threads", 0)));
+        this.compressionLevel = Math.max(1, Math.min(9, c.getInt("performance.compression-level", 3)));
+        this.deleteOldest = "delete-oldest".equalsIgnoreCase(c.getString("storage.when-full", "stop"));
         this.retentionDays = Math.max(0, c.getInt("storage.retention-days", 30));
         this.warnSizeBytes = gb(c.getDouble("storage.warn-size-gb", 5));
         this.stopSizeBytes = gb(c.getDouble("storage.stop-size-gb", 10));

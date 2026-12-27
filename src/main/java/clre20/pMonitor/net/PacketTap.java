@@ -1,6 +1,7 @@
 package clre20.pMonitor.net;
 
 import clre20.pMonitor.util.Log;
+import clre20.pMonitor.util.Perf;
 import clre20.pMonitor.nms.Nms;
 import clre20.pMonitor.nms.Ref;
 import io.netty.channel.ChannelHandlerContext;
@@ -22,6 +23,11 @@ public final class PacketTap extends ChannelOutboundHandlerAdapter {
     private final Logger logger;
     private final Class<?> packetClass;
     private boolean warned;
+    private ChannelHandlerContext encoder;
+    private Object protocol;
+    /** 0 = 其他、1 = 設定階段、2 = 遊戲中。 */
+    private int phase;
+    private int packets;
 
     public PacketTap(ClientState state, Logger logger) {
         this.state = state;
@@ -32,16 +38,27 @@ public final class PacketTap extends ChannelOutboundHandlerAdapter {
     @Override
     public void write(ChannelHandlerContext ctx, Object msg, ChannelPromise promise) throws Exception {
         if (this.packetClass.isInstance(msg)) {
+            long t0 = (++this.packets & 63) == 0 ? System.nanoTime() : 0;
             try {
-                Object protocol = Nms.get().protocolOf(ctx.pipeline().get("encoder"));
-                if (protocol != null) {
-                    this.state.onOutbound(msg, protocol);
+                // 編碼器只有在換階段時才會換，不必每個封包都重新找
+                if (this.encoder == null || this.encoder.isRemoved()) {
+                    this.encoder = ctx.pipeline().context("encoder");
+                    Nms nms = Nms.get();
+                    this.protocol = this.encoder == null ? null : nms.protocolOf(this.encoder.handler());
+                    String name = this.protocol == null ? "" : nms.protocolName(this.protocol);
+                    this.phase = name.equals("PLAY") ? 2 : name.equals("CONFIGURATION") ? 1 : 0;
+                }
+                if (this.phase != 0) {
+                    this.state.onOutbound(msg, this.protocol, this.phase == 2);
                 }
             } catch (Throwable t) {
                 if (!this.warned) {
                     this.warned = true;
                     Log.warn("packet-error", "type", msg.getClass().getSimpleName(), "error", Ref.rootMessage(t));
                 }
+            }
+            if (t0 != 0) {
+                Perf.NETWORK.add((System.nanoTime() - t0) * 64);
             }
         }
         super.write(ctx, msg, promise);

@@ -5,6 +5,7 @@ import clre20.pMonitor.data.PlayerDataStore;
 import clre20.pMonitor.record.Recorder;
 import clre20.pMonitor.record.RecordingManager;
 import clre20.pMonitor.util.Fmt;
+import clre20.pMonitor.util.Tasks;
 import org.bukkit.Bukkit;
 import org.bukkit.Material;
 import org.bukkit.entity.Player;
@@ -67,7 +68,7 @@ public final class PlayerMenu extends Menu {
         switch (slot) {
             case 11 -> toggleMain();
             case 13 -> {
-                if (!require("pmonitor.start")) {
+                if (!require("pmonitor.auto")) {
                     return;
                 }
                 PlayerDataStore.Entry data = this.plugin.playerData().getOrCreate(this.uuid, this.name);
@@ -128,7 +129,10 @@ public final class PlayerMenu extends Menu {
         if (!require("pmonitor.start")) {
             return;
         }
-        RecordingManager.StartResult result = rm.start(online);
+        rm.start(online, result -> Tasks.onPlayer(this.plugin, this.viewer, () -> started(result)));
+    }
+
+    private void started(RecordingManager.StartResult result) {
         switch (result) {
             case STARTED -> {
                 playSuccess();

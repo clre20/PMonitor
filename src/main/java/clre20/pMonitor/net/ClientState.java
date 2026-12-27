@@ -47,6 +47,8 @@ public final class ClientState {
     // 世界
     private final LongLinkedOpenHashSet chunks = new LongLinkedOpenHashSet();
     private final Int2ObjectLinkedOpenHashMap<EntityState> entities = new Int2ObjectLinkedOpenHashMap<>();
+    /** 上次寫入 tick 之後有移動的實體。 */
+    private final ArrayList<EntityState> moved = new ArrayList<>();
 
     // 介面
     private final LinkedHashMap<UUID, LinkedHashMap<Class<?>, Object>> bossBars = new LinkedHashMap<>();
@@ -103,27 +105,22 @@ public final class ClientState {
 
     // ================================================================ 封包進入點（Netty 執行緒）
 
-    public synchronized void onOutbound(Object packet, Object protocolInfo) {
+    /**
+     * @param play true = 遊戲階段；false = 設定階段（其他階段不會呼叫）
+     */
+    public synchronized void onOutbound(Object packet, Object protocolInfo, boolean play) {
         Nms nms = Nms.get();
-        String protocol = nms.protocolName(protocolInfo);
-        if (!protocol.equals("PLAY")) {
-            if (protocol.equals("CONFIGURATION")) {
-                this.configuring = true;
-                // 伺服器資源包（server.properties 的 resource-pack）通常在設定階段送出
-                Class<?> c = packet.getClass();
-                try {
-                    if (c == nms.packets.resourcePackPush) {
-                        this.resourcePacks.put(nms.fields.packPushId(packet), packet);
-                    } else if (c == nms.packets.resourcePackPop) {
-                        Optional<?> id = nms.fields.packPopId(packet);
-                        if (id.isEmpty()) {
-                            this.resourcePacks.clear();
-                        } else {
-                            this.resourcePacks.remove((UUID) id.get());
-                        }
+        if (!play) {
+            this.configuring = true;
+            // 伺服器資源包（server.properties 的 resource-pack）通常在設定階段送出
+            try {
+                switch (nms.packets.info(packet.getClass()).op()) {
+                    case PACK_PUSH -> this.resourcePacks.put(nms.fields.packPushId(packet), packet);
+                    case PACK_POP -> popPack(nms.fields.packPopId(packet));
+                    default -> {
                     }
-                } catch (Throwable ignored) {
                 }
+            } catch (Throwable ignored) {
             }
             return;
         }
@@ -133,232 +130,300 @@ public final class ClientState {
         handle(nms, packet);
     }
 
+    private void popPack(Optional<?> id) {
+        if (id.isEmpty()) {
+            this.resourcePacks.clear();
+        } else {
+            this.resourcePacks.remove((UUID) id.get());
+        }
+    }
+
     private void handle(Nms nms, Object packet) {
-        PacketClasses p = nms.packets;
-        Class<?> c = packet.getClass();
-        if (c == p.bundle) {
+        PacketClasses.Info info = nms.packets.info(packet.getClass());
+        if (info.op() == PacketClasses.Op.BUNDLE) {
             for (Object sub : nms.fields.subPackets(packet)) {
                 handle(nms, sub);
             }
             return;
         }
-        try {
-            update(nms, p, c, packet);
-        } catch (Throwable t) {
-            if (!this.warned) {
-                this.warned = true;
-                Log.warn("state-error", "type", c.getSimpleName(), "error", Ref.rootMessage(t));
+        if (info.op() != PacketClasses.Op.NONE) {
+            try {
+                update(nms, info.op(), packet);
+            } catch (Throwable t) {
+                if (!this.warned) {
+                    this.warned = true;
+                    Log.warn("state-error", "type", packet.getClass().getSimpleName(), "error", Ref.rootMessage(t));
+                }
             }
         }
         Recorder r = this.recorder;
         if (r != null) {
-            r.capture(packet, this.playCodec);
+            r.capture(packet, info, this.playCodec);
         }
     }
 
-    private void update(Nms nms, PacketClasses p, Class<?> c, Object pk) {
-        PacketFields f = nms.fields;
-        if (c == p.login) {
-            if (Boolean.getBoolean("pmonitor.debug.snapshot")) {
-                this.logger.info(clre20.pMonitor.config.ConsoleText.t("debug-login", "state", System.identityHashCode(this), "uuid", this.uuid));
-            }
-            this.loginPacket = pk;
-            this.selfId = f.loginPlayerId(pk);
-            this.configuring = false;
-            resetAll();
-            this.spawnInfo = Ref.component(pk, "commonPlayerSpawnInfo");
-            this.dimension = nms.resourceKeyId(f.spawnInfoDimension(this.spawnInfo));
-        } else if (c == p.respawn) {
-            this.spawnInfo = f.respawnSpawnInfo(pk);
-            String dim = nms.resourceKeyId(f.spawnInfoDimension(this.spawnInfo));
-            if (Boolean.getBoolean("pmonitor.debug.snapshot")) {
-                this.logger.info(clre20.pMonitor.config.ConsoleText.t("debug-respawn", "from", this.dimension, "to", dim, "state", System.identityHashCode(this), "chunks", this.chunks.size()));
-            }
-            if (!dim.equals(this.dimension)) {
-                this.chunks.clear();
-                this.entities.clear();
-                this.maps.clear();
-            }
-            this.dimension = dim;
-        } else if (c == p.startConfiguration) {
-            this.configuring = true;
-        } else if (c == p.chunkWithLight) {
-            this.chunks.add(f.chunkKey(pk));
-        } else if (c == p.forgetChunk) {
-            this.chunks.remove(f.forgetKey(pk));
-        } else if (c == p.addEntity) {
-            EntityState e = new EntityState(f.addId(pk), pk, f.addPosition(pk));
-            this.entities.put(e.id, e);
-        } else if (c == p.removeEntities) {
-            for (int id : f.removeIds(pk)) {
-                this.entities.remove(id);
-            }
-        } else if (c == p.setEntityData) {
-            EntityState e = this.entities.get(f.dataEntity(pk));
-            if (e != null) {
-                for (Object v : f.dataItems(pk)) {
-                    e.data.put(f.dataValueId(v), v);
-                }
-            }
-        } else if (c == p.setEquipment) {
-            EntityState e = this.entities.get(f.equipEntity(pk));
-            if (e != null) {
-                for (Object[] si : f.equipSlots(pk)) {
-                    e.equipment.put(si[0], si[1]);
-                }
-            }
-        } else if (c == p.setPassengers) {
-            EntityState e = this.entities.get(f.passengersVehicle(pk));
-            if (e != null) {
-                e.passengers = pk;
-            }
-        } else if (c == p.teleportEntity) {
-            EntityState e = this.entities.get(f.teleportId(pk));
-            if (e != null) {
-                f.applyTeleport(pk, e.pos);
-                e.pos[5] = e.pos[3];
-                e.onGround = f.teleportOnGround(pk);
-                e.moved = true;
-            }
-        } else if (c == p.positionSync) {
-            EntityState e = this.entities.get(f.syncId(pk));
-            if (e != null) {
-                double[] s = f.syncPosition(pk);
-                System.arraycopy(s, 0, e.pos, 0, 5);
-                e.onGround = f.syncOnGround(pk);
-                e.moved = true;
-            }
-        } else if (p.isMoveEntity(c)) {
-            EntityState e = this.entities.get(f.moveId(pk));
-            if (e != null) {
-                e.onGround = f.applyMove(pk, e.pos);
-                e.moved = true;
-            }
-        } else if (c == p.rotateHead) {
-            EntityState e = this.entities.get(f.headId(pk));
-            if (e != null) {
-                e.pos[5] = f.headRot(pk);
-                e.moved = true;
-            }
-        } else if (c == p.bossEvent) {
-            UUID id = f.bossId(pk);
-            if (f.isBossRemove(pk)) {
-                this.bossBars.remove(id);
-            } else if (f.isBossAdd(pk)) {
-                LinkedHashMap<Class<?>, Object> ops = new LinkedHashMap<>();
-                ops.put(f.bossOperation(pk).getClass(), pk);
-                this.bossBars.put(id, ops);
-            } else {
-                LinkedHashMap<Class<?>, Object> ops = this.bossBars.get(id);
-                if (ops != null) {
-                    ops.put(f.bossOperation(pk).getClass(), pk);
-                }
-            }
-        } else if (c == p.tabList) {
-            this.tabList = pk;
-        } else if (c == p.playerInfoUpdate) {
-            Set<?> actions = f.infoActions(pk);
-            boolean add = false;
-            for (Object a : actions) {
-                if (((Enum<?>) a).name().equals("ADD_PLAYER")) {
-                    add = true;
-                }
-            }
-            for (Object entry : f.infoEntries(pk)) {
-                UUID id = f.entryProfileId(entry);
-                Object old = this.playerInfo.get(id);
-                if (add || old == null) {
-                    this.playerInfo.put(id, entry);
-                } else {
-                    this.playerInfo.put(id, f.mergeEntry(old, entry, actions));
-                }
-            }
-        } else if (c == p.playerInfoRemove) {
-            for (Object id : f.infoRemoveIds(pk)) {
-                this.playerInfo.remove((UUID) id);
-            }
-        } else if (c == p.setPlayerTeam) {
-            updateTeam(f, pk);
-        } else if (c == p.setObjective) {
-            String name = f.objectiveName(pk);
-            int method = f.objectiveMethod(pk);
-            if (method == 0) {
-                this.objectives.put(name, new Object[]{pk, null});
-            } else if (method == 1) {
-                this.objectives.remove(name);
-                this.scores.remove(name);
-                this.displaySlots.values().removeIf(d -> name.equals(f.displayObjective(d)));
-            } else {
-                Object[] o = this.objectives.get(name);
-                if (o != null) {
-                    o[1] = pk;
-                }
-            }
-        } else if (c == p.setDisplayObjective) {
-            this.displaySlots.put(f.displaySlot(pk), pk);
-        } else if (c == p.setScore) {
-            this.scores.computeIfAbsent(f.scoreObjective(pk), k -> new LinkedHashMap<>()).put(f.scoreOwner(pk), pk);
-        } else if (c == p.resetScore) {
-            String obj = f.resetObjective(pk);
-            String owner = f.resetOwner(pk);
-            if (obj == null) {
-                for (LinkedHashMap<String, Object> m : this.scores.values()) {
-                    m.remove(owner);
-                }
-            } else {
-                LinkedHashMap<String, Object> m = this.scores.get(obj);
-                if (m != null) {
-                    m.remove(owner);
-                }
-            }
-        } else if (c == p.setTime) {
-            this.time = pk;
-        } else if (c == p.changeDifficulty) {
-            this.difficulty = pk;
-        } else if (c == p.setDefaultSpawn) {
-            this.spawnPosition = pk;
-        } else if (c == p.serverData) {
-            this.serverData = pk;
-        } else if (c == p.initializeBorder) {
-            this.initBorder = pk;
-            this.borderOps.clear();
-        } else if (p.borderOps.contains(c)) {
-            if (this.borderOps.size() > 64) {
-                this.borderOps.remove(0);
-            }
-            this.borderOps.add(pk);
-        } else if (c == p.gameEvent) {
-            String name = f.gameEventName(pk);
-            if (name != null) {
-                if (name.equals("START_RAINING") || name.equals("STOP_RAINING")) {
-                    name = "RAIN";
-                }
-                this.gameEvents.put(name, pk);
-            }
-        } else if (c == p.resourcePackPush) {
-            this.resourcePacks.put(f.packPushId(pk), pk);
-        } else if (c == p.resourcePackPop) {
-            Optional<?> id = f.packPopId(pk);
-            if (id.isEmpty()) {
-                this.resourcePacks.clear();
-            } else {
-                this.resourcePacks.remove((UUID) id.get());
-            }
-        } else if (c == p.setHealth) {
-            this.health = pk;
-        } else if (c == p.setExperience) {
-            this.experience = pk;
-        } else if (c == p.updateMobEffect) {
-            if (f.effectEntity(pk) == this.selfId) {
-                this.selfEffects.put(f.effectHolder(pk), pk);
-            }
-        } else if (c == p.removeMobEffect) {
-            if (f.removeEffectEntity(pk) == this.selfId) {
-                this.selfEffects.remove(f.removeEffectHolder(pk));
-            }
-        } else if (c == p.mapItemData) {
-            updateMap(pk);
+    /** 實體位置有變：下一次寫入 tick 時記錄。 */
+    private void moved(EntityState e) {
+        if (!e.moved) {
+            e.moved = true;
+            this.moved.add(e);
         }
+    }
+
+    private void update(Nms nms, PacketClasses.Op op, Object pk) {
+        PacketFields f = nms.fields;
+        switch (op) {
+            case MOVE -> {
+                EntityState e = this.entities.get(f.moveId(pk));
+                if (e != null) {
+                    e.onGround = f.applyMove(pk, e.pos);
+                    moved(e);
+                }
+            }
+            case ROTATE_HEAD -> {
+                EntityState e = this.entities.get(f.headId(pk));
+                if (e != null) {
+                    e.pos[5] = f.headRot(pk);
+                    moved(e);
+                }
+            }
+            case POSITION_SYNC -> {
+                EntityState e = this.entities.get(f.syncId(pk));
+                if (e != null) {
+                    double[] s = f.syncPosition(pk);
+                    System.arraycopy(s, 0, e.pos, 0, 5);
+                    e.onGround = f.syncOnGround(pk);
+                    moved(e);
+                }
+            }
+            case MOTION -> {
+                EntityState e = this.entities.get(f.motionId(pk));
+                if (e != null) {
+                    e.motion = pk;
+                }
+            }
+            case ENTITY_DATA -> {
+                EntityState e = this.entities.get(f.dataEntity(pk));
+                if (e != null) {
+                    for (Object v : f.dataItems(pk)) {
+                        e.data.put(f.dataValueId(v), v);
+                    }
+                }
+            }
+            case TELEPORT -> {
+                EntityState e = this.entities.get(f.teleportId(pk));
+                if (e != null) {
+                    f.applyTeleport(pk, e.pos);
+                    e.pos[5] = e.pos[3];
+                    e.onGround = f.teleportOnGround(pk);
+                    moved(e);
+                }
+            }
+            case ADD_ENTITY -> {
+                EntityState e = new EntityState(f.addId(pk), pk, f.addPosition(pk));
+                this.entities.put(e.id, e);
+            }
+            case REMOVE_ENTITIES -> {
+                for (int id : f.removeIds(pk)) {
+                    EntityState e = this.entities.remove(id);
+                    if (e != null) {
+                        e.removed = true;
+                    }
+                }
+            }
+            case EQUIPMENT -> {
+                EntityState e = this.entities.get(f.equipEntity(pk));
+                if (e != null) {
+                    for (Object[] si : f.equipSlots(pk)) {
+                        e.equipment.put(si[0], si[1]);
+                    }
+                }
+            }
+            case ATTRIBUTES -> {
+                EntityState e = this.entities.get(f.attributesEntity(pk));
+                if (e != null) {
+                    // 相同屬性組合的新封包取代舊的
+                    Object key = f.attributeKeys(pk);
+                    e.attributes.remove(key);
+                    e.attributes.put(key, pk);
+                }
+            }
+            case PASSENGERS -> {
+                EntityState e = this.entities.get(f.passengersVehicle(pk));
+                if (e != null) {
+                    e.passengers = pk;
+                }
+            }
+            case LINK -> {
+                EntityState e = this.entities.get(f.linkSource(pk));
+                if (e != null) {
+                    e.link = pk;
+                }
+            }
+            case CHUNK -> this.chunks.add(f.chunkKey(pk));
+            case FORGET_CHUNK -> {
+                long key = f.forgetKey(pk);
+                this.chunks.remove(key);
+                Recorder r = this.recorder;
+                if (r != null) {
+                    r.forgetChunk(key);
+                }
+            }
+            case LOGIN -> {
+                this.loginPacket = pk;
+                this.selfId = f.loginPlayerId(pk);
+                this.configuring = false;
+                resetAll();
+                this.spawnInfo = Ref.component(pk, "commonPlayerSpawnInfo");
+                this.dimension = nms.resourceKeyId(f.spawnInfoDimension(this.spawnInfo));
+            }
+            case RESPAWN -> {
+                this.spawnInfo = f.respawnSpawnInfo(pk);
+                String dim = nms.resourceKeyId(f.spawnInfoDimension(this.spawnInfo));
+                if (!dim.equals(this.dimension)) {
+                    this.chunks.clear();
+                    clearEntities();
+                    this.maps.clear();
+                    Recorder r = this.recorder;
+                    if (r != null) {
+                        r.forgetAllChunks();
+                    }
+                }
+                this.dimension = dim;
+            }
+            case START_CONFIGURATION -> this.configuring = true;
+            case BOSS -> {
+                UUID id = f.bossId(pk);
+                if (f.isBossRemove(pk)) {
+                    this.bossBars.remove(id);
+                } else if (f.isBossAdd(pk)) {
+                    LinkedHashMap<Class<?>, Object> ops = new LinkedHashMap<>();
+                    ops.put(f.bossOperation(pk).getClass(), pk);
+                    this.bossBars.put(id, ops);
+                } else {
+                    LinkedHashMap<Class<?>, Object> ops = this.bossBars.get(id);
+                    if (ops != null) {
+                        ops.put(f.bossOperation(pk).getClass(), pk);
+                    }
+                }
+            }
+            case TAB_LIST -> this.tabList = pk;
+            case INFO_UPDATE -> {
+                Set<?> actions = f.infoActions(pk);
+                boolean add = false;
+                for (Object a : actions) {
+                    if (((Enum<?>) a).name().equals("ADD_PLAYER")) {
+                        add = true;
+                    }
+                }
+                for (Object entry : f.infoEntries(pk)) {
+                    UUID id = f.entryProfileId(entry);
+                    Object old = this.playerInfo.get(id);
+                    if (add || old == null) {
+                        this.playerInfo.put(id, entry);
+                    } else {
+                        this.playerInfo.put(id, f.mergeEntry(old, entry, actions));
+                    }
+                }
+            }
+            case INFO_REMOVE -> {
+                for (Object id : f.infoRemoveIds(pk)) {
+                    this.playerInfo.remove((UUID) id);
+                }
+            }
+            case TEAM -> updateTeam(f, pk);
+            case OBJECTIVE -> {
+                String name = f.objectiveName(pk);
+                int method = f.objectiveMethod(pk);
+                if (method == 0) {
+                    this.objectives.put(name, new Object[]{pk, null});
+                } else if (method == 1) {
+                    this.objectives.remove(name);
+                    this.scores.remove(name);
+                    this.displaySlots.values().removeIf(d -> name.equals(f.displayObjective(d)));
+                } else {
+                    Object[] o = this.objectives.get(name);
+                    if (o != null) {
+                        o[1] = pk;
+                    }
+                }
+            }
+            case DISPLAY_OBJECTIVE -> this.displaySlots.put(f.displaySlot(pk), pk);
+            case SCORE -> this.scores.computeIfAbsent(f.scoreObjective(pk), k -> new LinkedHashMap<>()).put(f.scoreOwner(pk), pk);
+            case RESET_SCORE -> {
+                String obj = f.resetObjective(pk);
+                String owner = f.resetOwner(pk);
+                if (obj == null) {
+                    for (LinkedHashMap<String, Object> m : this.scores.values()) {
+                        m.remove(owner);
+                    }
+                } else {
+                    LinkedHashMap<String, Object> m = this.scores.get(obj);
+                    if (m != null) {
+                        m.remove(owner);
+                    }
+                }
+            }
+            case TIME -> this.time = pk;
+            case DIFFICULTY -> this.difficulty = pk;
+            case DEFAULT_SPAWN -> this.spawnPosition = pk;
+            case SERVER_DATA -> this.serverData = pk;
+            case INIT_BORDER -> {
+                this.initBorder = pk;
+                this.borderOps.clear();
+            }
+            case BORDER -> {
+                if (this.borderOps.size() > 64) {
+                    this.borderOps.remove(0);
+                }
+                this.borderOps.add(pk);
+            }
+            case GAME_EVENT -> {
+                String name = f.gameEventName(pk);
+                if (name != null) {
+                    if (name.equals("START_RAINING") || name.equals("STOP_RAINING")) {
+                        name = "RAIN";
+                    }
+                    this.gameEvents.put(name, pk);
+                }
+            }
+            case PACK_PUSH -> this.resourcePacks.put(f.packPushId(pk), pk);
+            case PACK_POP -> popPack(f.packPopId(pk));
+            case HEALTH -> this.health = pk;
+            case EXPERIENCE -> this.experience = pk;
+            case UPDATE_EFFECT -> {
+                if (f.effectEntity(pk) == this.selfId) {
+                    this.selfEffects.put(f.effectHolder(pk), pk);
+                }
+            }
+            case REMOVE_EFFECT -> {
+                if (f.removeEffectEntity(pk) == this.selfId) {
+                    this.selfEffects.remove(f.removeEffectHolder(pk));
+                }
+            }
+            case MAP -> updateMap(pk);
+            default -> {
+            }
+        }
+    }
+
+    private void clearEntities() {
+        for (EntityState e : this.entities.values()) {
+            e.removed = true;
+        }
+        this.entities.clear();
+    }
+
+    /** 取出上次之後有移動的實體（需在 synchronized 區塊內呼叫，用完要 {@link #clearMoved()}）。 */
+    public List<EntityState> movedEntities() {
+        return this.moved;
+    }
+
+    public void clearMoved() {
+        for (EntityState e : this.moved) {
+            e.moved = false;
+        }
+        this.moved.clear();
     }
 
     private void updateTeam(PacketFields f, Object pk) {
@@ -437,7 +502,11 @@ public final class ClientState {
 
     private void resetAll() {
         this.chunks.clear();
-        this.entities.clear();
+        clearEntities();
+        Recorder r = this.recorder;
+        if (r != null) {
+            r.forgetAllChunks();
+        }
         this.bossBars.clear();
         this.tabList = null;
         this.playerInfo.clear();
@@ -477,6 +546,7 @@ public final class ClientState {
     /** 在持有鎖的情況下掛上錄製器：之後的封包都會送進錄製器，保證不會跟快照重複或遺漏。 */
     public synchronized void attach(Recorder recorder) {
         this.recorder = recorder;
+        clearMoved();
     }
 
     public synchronized void detach(Recorder recorder) {
@@ -515,12 +585,8 @@ public final class ClientState {
         return new ArrayList<>(this.entities.values());
     }
 
-    public EntityState entity(int id) {
-        return this.entities.get(id);
-    }
-
-    public int[] entityIds() {
-        return this.entities.keySet().toIntArray();
+    public boolean hasChunk(long key) {
+        return this.chunks.contains(key);
     }
 
     /** 介面類封包（玩家列表、王者血條、計分板、環境）依建立快照所需的順序輸出。 */
@@ -630,10 +696,18 @@ public final class ClientState {
         /** {x, y, z, yRot, xRot, headRot} */
         public final double[] pos;
         public boolean onGround;
-        public boolean moved;
+        boolean moved;
         public final LinkedHashMap<Integer, Object> data = new LinkedHashMap<>();
         public final LinkedHashMap<Object, Object> equipment = new LinkedHashMap<>();
+        public final LinkedHashMap<Object, Object> attributes = new LinkedHashMap<>();
         public Object passengers;
+        public Object motion;
+        public Object link;
+        boolean removed;
+
+        public boolean isRemoved() {
+            return this.removed;
+        }
 
         EntityState(int id, Object addPacket, double[] pos) {
             this.id = id;

@@ -2,6 +2,7 @@ package clre20.pMonitor.update;
 
 import clre20.pMonitor.PMonitor;
 import clre20.pMonitor.util.Log;
+import clre20.pMonitor.util.Tasks;
 import org.bukkit.Bukkit;
 import org.bukkit.command.CommandSender;
 import org.bukkit.entity.Player;
@@ -58,9 +59,7 @@ public final class UpdateNotifier implements Listener {
 
     /** 回到主執行緒；插件已關閉時不做事。 */
     private void runSync(Runnable task) {
-        if (this.plugin.isEnabled()) {
-            Bukkit.getScheduler().runTask(this.plugin, task);
-        }
+        Tasks.global(this.plugin, task);
     }
 
     private String reason(UpdateChecker.Result r) {
@@ -76,7 +75,7 @@ public final class UpdateNotifier implements Listener {
             return;
         }
         UUID id = player.getUniqueId();
-        Bukkit.getScheduler().runTaskLater(this.plugin, () -> this.plugin.updates().check().thenAccept(r -> {
+        Tasks.playerLater(this.plugin, player, () -> this.plugin.updates().check().thenAccept(r -> {
             if (r.status() != UpdateChecker.Status.NEWER) {
                 return;
             }

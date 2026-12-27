@@ -8,17 +8,27 @@ import com.google.gson.JsonParser;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 
+import java.io.BufferedInputStream;
+import java.io.BufferedOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.logging.Level;
 import java.util.logging.Logger;
+import java.util.zip.CRC32;
+import java.util.zip.Deflater;
+import java.util.zip.Inflater;
+import java.util.zip.InflaterInputStream;
 
 /**
  * 修復上次沒有正常結束的錄製（伺服器當機、強制終止、斷電）。
@@ -78,9 +88,14 @@ public final class Recovery {
                 total += chunks.getAsJsonObject(key).get("duration").getAsInt();
             }
 
-            // 找出寫到一半的段落
+            // 找出寫到一半的段落（.z 是邊錄邊壓縮的格式，沒有的是 1.1.x 留下的）
             int next = chunks.size();
+            Path packed = workDir.resolve("c" + next + ".flashback" + PackedFile.SUFFIX);
             Path partial = workDir.resolve("c" + next + ".flashback");
+            if (Files.exists(packed)) {
+                unpackPartial(packed, partial);
+                Files.delete(packed);
+            }
             if (Files.exists(partial)) {
                 int ticks = truncateToLastTick(partial);
                 if (ticks > 0) {
@@ -94,9 +109,10 @@ public final class Recovery {
                 }
             }
             // 清掉更後面不該存在的段落
-            for (int i = next + 1; Files.exists(workDir.resolve("c" + i + ".flashback")); i++) {
-                Files.deleteIfExists(workDir.resolve("c" + i + ".flashback"));
+            for (int i = next + 1; Files.deleteIfExists(workDir.resolve("c" + i + ".flashback"))
+                | Files.deleteIfExists(workDir.resolve("c" + i + ".flashback" + PackedFile.SUFFIX)); i++) {
             }
+            repairChunkCaches(workDir.resolve(FlashbackWriter.CHUNK_DIR));
 
             if (chunks.size() == 0 || total == 0) {
                 Log.warn("recover-empty", "file", workDir.getFileName());
@@ -119,11 +135,107 @@ public final class Recovery {
             long start = info.has("start") ? info.get("start").getAsLong() : file.createdMillis();
             long end = start + total * 50L;
             file.writeInfo(RecordingFile.Status.INTERRUPTED, total, start, end);
-            file.finish();
+            file.finishFromDisk();
             return file.zipFile();
         } catch (Throwable t) {
             Log.severe("recover-failed", t, "file", workDir.getFileName());
             return null;
+        }
+    }
+
+    // ---------------------------------------------------------------- 壓縮檔
+
+    /** 解壓縮到內容中斷為止（最後可能不完整）。 */
+    private static void unpackPartial(Path packed, Path target) throws IOException {
+        try (InputStream in = inflate(packed); OutputStream out = new BufferedOutputStream(Files.newOutputStream(target), 1 << 16)) {
+            byte[] b = new byte[1 << 16];
+            int n;
+            while ((n = readQuietly(in, b, b.length)) > 0) {
+                out.write(b, 0, n);
+            }
+        }
+    }
+
+    private static InputStream inflate(Path packed) throws IOException {
+        Inflater inflater = new Inflater(true);
+        return new InflaterInputStream(new BufferedInputStream(Files.newInputStream(packed), 1 << 16), inflater, 1 << 14) {
+            @Override
+            public void close() throws IOException {
+                super.close();
+                inflater.end();
+            }
+        };
+    }
+
+    /** 檔案中斷時當作結尾。 */
+    private static int readQuietly(InputStream in, byte[] b, int max) {
+        int total = 0;
+        try {
+            while (total < max) {
+                int n = in.read(b, total, max - total);
+                if (n < 0) {
+                    break;
+                }
+                total += n;
+            }
+        } catch (IOException e) {
+            // 寫到一半就中斷：到這裡為止
+        }
+        return total;
+    }
+
+    /** 已完整寫完的壓縮檔：算出 zip 需要的大小與檢查碼。內容不完整時丟出例外。 */
+    static ZipAssembler.Entry measure(Path packed, String name) throws IOException {
+        CRC32 crc = new CRC32();
+        long raw = 0;
+        try (InputStream in = inflate(packed)) {
+            byte[] b = new byte[1 << 16];
+            int n;
+            while ((n = in.read(b)) > 0) {
+                crc.update(b, 0, n);
+                raw += n;
+            }
+        }
+        return new ZipAssembler.Entry(name, packed, crc.getValue(), raw, Files.size(packed));
+    }
+
+    /** 沒有寫完的區塊快取：只留下完整的區塊，重新壓縮。 */
+    private static void repairChunkCaches(Path dir) throws IOException {
+        if (!Files.isDirectory(dir)) {
+            return;
+        }
+        List<Path> files = new ArrayList<>();
+        try (DirectoryStream<Path> s = Files.newDirectoryStream(dir, "*" + PackedFile.SUFFIX)) {
+            s.forEach(files::add);
+        }
+        for (Path f : files) {
+            try {
+                measure(f, "");
+                continue;
+            } catch (IOException e) {
+                // 需要修復
+            }
+            Path fixed = f.resolveSibling(f.getFileName() + ".tmp");
+            PackedFile out = new PackedFile(fixed, "", Deflater.BEST_SPEED);
+            try (InputStream in = inflate(f)) {
+                byte[] head = new byte[4];
+                while (readQuietly(in, head, 4) == 4) {
+                    int length = ByteBuffer.wrap(head).getInt();
+                    if (length < 0 || length > 64 * 1024 * 1024) {
+                        break;
+                    }
+                    byte[] data = new byte[length];
+                    if (readQuietly(in, data, length) != length) {
+                        break;
+                    }
+                    out.write(head, 0, 4);
+                    out.write(data, 0, length);
+                }
+                out.finish();
+            } finally {
+                out.abort();
+            }
+            Files.move(fixed, f, StandardCopyOption.REPLACE_EXISTING);
         }
     }
 

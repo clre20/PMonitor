@@ -1,29 +1,28 @@
 package clre20.pMonitor.record;
 
-import clre20.pMonitor.util.Log;
 import clre20.pMonitor.net.ClientState;
 import clre20.pMonitor.nms.Nms;
 import clre20.pMonitor.nms.PacketClasses;
+import clre20.pMonitor.nms.PacketFields;
 import clre20.pMonitor.nms.Ref;
+import clre20.pMonitor.util.Log;
+import clre20.pMonitor.util.Perf;
+import io.netty.buffer.ByteBuf;
+import io.netty.buffer.Unpooled;
+import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import org.bukkit.block.Block;
-import org.bukkit.Bukkit;
 import org.bukkit.entity.Player;
 
 import java.io.IOException;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.HashMap;
-import java.util.HashSet;
-import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ConcurrentLinkedQueue;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.logging.Level;
 import java.util.logging.Logger;
@@ -31,27 +30,63 @@ import java.util.logging.Logger;
 /**
  * 錄製一位玩家的一個檔案（一個分段）。
  * <ul>
- *   <li>Netty 執行緒：{@link #capture} 把送往玩家的封包編碼後放進佇列</li>
- *   <li>主執行緒：{@link #tick} 每 tick 排空佇列、補上玩家自己的動作與實體位置、寫入 NextTick</li>
- *   <li>寫檔執行緒：所有檔案寫入都在這裡依序執行</li>
+ *   <li>網路執行緒：{@link #capture} 把送往玩家的封包直接編碼到目前的區塊緩衝</li>
+ *   <li>玩家所在的執行緒：{@link #tick} 每 tick 補上玩家自己的動作、有移動的實體位置與 tick 標記</li>
+ *   <li>寫檔執行緒：壓縮與寫入，全部錄製共用（{@link WriterPool}）</li>
  * </ul>
+ * 前兩者都在 {@link ClientState} 的鎖內進行，每次只持有極短的時間。
+ * 伺服器上的實體與區塊完全不讀取（只有玩家在錄製前就已經收到的區塊例外），所以同時錄很多人也不會拖慢 tick。
  */
 public final class Recorder {
 
     public enum StopReason { MANUAL, QUIT, SHUTDOWN, SPLIT, STORAGE, ERROR }
 
-    /** 快照超過這個毫秒數就記 log（除錯用：-Dpmonitor.snapshotLogMs=0 會記錄每一次）。 */
-    private static final long SLOW_SNAPSHOT_MS = Long.getLong("pmonitor.snapshotLogMs", 100L);
-    /** 快照的區塊分散到多個 tick 產生，每 tick 最多用這麼多時間（毫秒）。 */
-    private static final long CHUNK_BUDGET_NANOS = Long.getLong("pmonitor.chunkBudgetMs", 3L) * 1_000_000L;
-    /** 每 tick 至少產生這麼多個區塊，避免拖太久。 */
-    private static final int CHUNK_MIN_PER_TICK = 16;
-    /** 超過這麼多 tick 還沒產生完就一次做完（保險）。 */
-    private static final int CHUNK_MAX_TICKS = 100;
-    private static final byte KIND_GAME = 0;
-    private static final byte KIND_CHUNK = 1;
+    /** 緩衝超過這個大小就交給寫檔執行緒。 */
+    private static final int BLOCK_SIZE = 64 * 1024;
+    /** 每隔幾個 tick 至少交一次；每隔幾次同步到磁碟（當機最多遺失約 5 秒）。 */
+    private static final int BLOCK_TICKS = 20;
+    private static final int SYNC_BLOCKS = 5;
+    /** 等待寫入的資料超過這個量（磁碟跟不上）就暫停錄製，降下來再繼續。 */
+    private static final long MAX_BACKLOG = Math.max(2L, Long.getLong("pmonitor.maxBacklogMb", 48L)) * 1024 * 1024;
+    private static final long RESUME_BACKLOG = Math.min(2L * 1024 * 1024, MAX_BACKLOG / 4);
+    /** 全部錄製合計的上限：很多人同時錄、硬碟又跟不上時，由積最多的先暫停。 */
+    private static final long MAX_TOTAL_BACKLOG = Math.max(64L * 1024 * 1024, Math.min(256L * 1024 * 1024, Runtime.getRuntime().maxMemory() / 32));
+    private static final AtomicLong TOTAL_BACKLOG = new AtomicLong();
+    /** 補產生區塊時，全部錄製合計每 50 毫秒最多用這麼多時間（毫秒）。 */
+    private static final long CHUNK_BUDGET_NANOS = Math.max(1L, Long.getLong("pmonitor.chunkBudgetMs", 2L)) * 1_000_000L;
+    /** 補產生區塊最多等這麼多 tick，之後略過剩下的。 */
+    private static final int CHUNK_MAX_TICKS = 20 * 120;
 
-    private record Captured(byte kind, byte[] data) {
+    private static final AtomicLong BUDGET_SLOT = new AtomicLong();
+    private static final AtomicLong BUDGET_USED = new AtomicLong();
+
+    private record BlockKey(long pos) {
+    }
+
+    private record BlockEntityKey(long pos) {
+    }
+
+    private record SectionKey(long section, long positions) {
+    }
+
+    private record LightKey(long masks) {
+    }
+
+    private interface IoTask {
+        void run() throws IOException;
+    }
+
+    /** 等待補齊區塊的快照。 */
+    private static final class PendingSnapshot {
+        final SnapshotBuilder.Data data;
+        /** 快照完成前收到的內容，依序排在快照後面。 */
+        final List<Runnable> held = new ArrayList<>();
+        int next;
+        int ticks;
+
+        PendingSnapshot(SnapshotBuilder.Data data) {
+            this.data = data;
+        }
     }
 
     private final Logger logger;
@@ -61,51 +96,45 @@ public final class Recorder {
     private final ClientState state;
     private final RecordingFile file;
     private final FlashbackWriter writer;
-    private final ExecutorService executor;
-    private final ConcurrentLinkedQueue<Captured> queue = new ConcurrentLinkedQueue<>();
-    private final List<Object> synthesized = new ArrayList<>();
+    private final WriterPool.Serial io;
     private final AtomicReference<Throwable> error = new AtomicReference<>();
+    private final AtomicLong backlog = new AtomicLong();
     private final long startMillis = System.currentTimeMillis();
 
-    private volatile boolean accepting;
-    private volatile boolean suspended;
-    private volatile boolean resetLocal;
+    // 以下都在 state 的鎖內存取
+    private ByteBuf block = Unpooled.buffer(BLOCK_SIZE / 2);
+    private int blockTicks;
+    private int blocks;
+    private final Map<Long, ChunkImage> images = new Long2ObjectOpenHashMap<>();
+    private PendingSnapshot pending;
+    /** 檔案裡已經有段落，內容可以接在後面。 */
+    private boolean segmentOpen;
+    private boolean accepting;
+    private boolean suspended;
+    /** 暫停過，前後內容不連續：下一段播放時必須套用快照。 */
+    private boolean gap;
+    private boolean overrun;
     private boolean started;
     private boolean stopped;
-    private int ticks;
+    private volatile int ticks;
     private int segmentTicks;
+    private int segmentLimit;
 
     // 玩家本身的上一次狀態
     private final Object[] lastEquipment;
     private final Object[] lastHotbar = new Object[9];
+    private final double[] lastSelf = {Double.NaN, 0, 0, 0, 0, 0};
+    private boolean lastSelfGround;
+    private int lastInventory = -1;
     private int lastHeldSlot = -1;
     private int[] lastDestroy = {0, 0, 0, -1};
     private boolean wasSwinging;
     private int lastSwingTime;
-    /** 正在分散產生區塊的快照；不為 null 時，寫入工作先暫存在 deferred，快照寫完後再依序送出。 */
-    private PendingSnapshot pendingSnapshot;
-    private final List<IoTask> deferred = new ArrayList<>();
+    private boolean resetLocal;
+    private Object lastLevel;
+    private String lastDimension;
 
-    private static final class PendingSnapshot {
-        final SnapshotBuilder.Result snapshot;
-        final List<SnapshotBuilder.Item> chunks = new ArrayList<>();
-        final long t0;
-        int next;
-        int ticks;
-        long buildNanos;
-        /** 單一 tick 內最長的花費（第一個 tick 含快照其他內容）。 */
-        long maxStepNanos;
-
-        PendingSnapshot(SnapshotBuilder.Result snapshot, long t0) {
-            this.snapshot = snapshot;
-            this.t0 = t0;
-        }
-    }
-
-    private final Map<Integer, double[]> lastPositions = new HashMap<>();
-    private long positionStamp;
-
-    public Recorder(Logger logger, Player player, ClientState state, RecordingFile file) throws IOException {
+    public Recorder(Logger logger, Player player, ClientState state, RecordingFile file, WriterPool pool, int compressionLevel) throws IOException {
         this.logger = logger;
         this.nms = Nms.get();
         this.uuid = player.getUniqueId();
@@ -113,263 +142,456 @@ public final class Recorder {
         this.state = state;
         this.file = file;
         this.writer = new FlashbackWriter(file.workDir(), file.displayName(), file.mcVersion(), file.worldName(),
-            file.dataVersion(), file.protocolVersion());
+            file.dataVersion(), file.protocolVersion(), compressionLevel);
         this.lastEquipment = new Object[this.nms.equipmentSlots().length];
-        this.executor = Executors.newSingleThreadExecutor(r -> {
-            Thread t = new Thread(r, "PMonitor-Writer-" + this.playerName);
-            t.setDaemon(false);
-            return t;
-        });
+        this.io = pool.serial();
         file.writeInfo(RecordingFile.Status.RECORDING, 0, this.startMillis, this.startMillis);
     }
 
     // ================================================================ 開始
 
-    /** 在主執行緒開始錄製（建立快照並掛上封包擷取）。玩家必須已經進入遊戲。 */
+    /** 在玩家所在的執行緒開始錄製。玩家必須已經進入遊戲。 */
     public void start(Player player) {
-        long t0 = System.nanoTime();
-        SnapshotBuilder.Result snapshot = SnapshotBuilder.build(this.nms, player, this.state, () -> {
+        synchronized (this.state) {
             this.accepting = true;
             this.state.attach(this);
-        }, true);
-        this.lastPositions.putAll(snapshot.positions());
-        initLocal(player);
-        submit(this.writer::beginSegment);
-        submit(this.writer::beginSnapshot);
-        this.started = true;
-        beginSnapshotBody(snapshot, t0);
+            // 大家同時進服時，讓每個人換段的時間錯開
+            this.segmentLimit = FlashbackFormat.TICKS_PER_SEGMENT - Math.floorMod(this.uuid.hashCode(), Math.max(1, FlashbackFormat.TICKS_PER_SEGMENT / 5));
+            this.started = true;
+            snapshot(player);
+        }
+        advance(player);
     }
 
     /**
-     * 快照的其他內容已備妥，接著產生區塊。區塊很多時分散到之後幾個 tick，
-     * 這段期間的封包與動作先暫存，快照寫完後再依序寫入（方塊變化是「設成某方塊」，重複套用不影響結果）。
-     */
-    private void beginSnapshotBody(SnapshotBuilder.Result snapshot, long t0) {
-        PendingSnapshot ps = new PendingSnapshot(snapshot, t0);
-        ps.buildNanos = System.nanoTime() - t0;
-        this.pendingSnapshot = ps;
-        advanceSnapshot(false);
-    }
-
-    /**
-     * 產生下一批區塊；全部產生完就寫入快照並送出暫存的工作。
+     * 接續前一個檔案（自動分段）：前一個檔案停止，已知的區塊直接沿用，不必請伺服器重新產生。
      *
-     * @param all true 時一次產生剩下的全部（停止錄製、暫停時）
+     * @return 前一個檔案存檔完成的 future
      */
-    private void advanceSnapshot(boolean all) {
-        PendingSnapshot ps = this.pendingSnapshot;
+    public CompletableFuture<RecordingFile> continueFrom(Recorder previous, Player player) {
+        synchronized (this.state) {
+            List<ChunkImage[]> carried = new ArrayList<>();
+            CompletableFuture<RecordingFile> saved = previous.stop(StopReason.SPLIT);
+            for (Map.Entry<Long, ChunkImage> e : previous.images.entrySet()) {
+                if (!e.getValue().rebuild) {
+                    ChunkImage copy = e.getValue().copy();
+                    this.images.put(e.getKey(), copy);
+                    carried.add(new ChunkImage[]{e.getValue(), copy});
+                }
+            }
+            this.io.waitFor(saved);
+            submit(() -> {
+                RecordingFile before = saved.isCompletedExceptionally() ? null : saved.getNow(null);
+                if (before == null) {
+                    return;
+                }
+                Map<Integer, List<ChunkImage>> wanted = new HashMap<>();
+                for (ChunkImage[] c : carried) {
+                    if (c[0].index >= 0) {
+                        wanted.computeIfAbsent(c[0].index, k -> new ArrayList<>()).add(c[1]);
+                    }
+                }
+                this.writer.importChunks(before.zipFile(), wanted);
+            }, 0);
+            start(player);
+            return saved;
+        }
+    }
+
+    // ================================================================ 快照
+
+    /** 開始一個新段落（需持有鎖，在玩家所在的執行緒）。 */
+    private void snapshot(Player player) {
+        flushBlock();
+        SnapshotBuilder.Data data = SnapshotBuilder.collect(this.nms, player, this.state, this.images);
+        this.state.clearMoved();
+        initLocal(player);
+        this.segmentTicks = 0;
+        this.pending = new PendingSnapshot(data);
+        if (data.missing.length == 0) {
+            completeSnapshot();
+        }
+    }
+
+    /** 補產生缺少的區塊：每次只用一點時間，分散到之後的 tick（玩家所在的執行緒，不持有鎖）。 */
+    private void advance(Player player) {
+        PendingSnapshot ps;
+        synchronized (this.state) {
+            ps = this.pending;
+        }
         if (ps == null) {
             return;
         }
-        long[] order = ps.snapshot.chunkOrder();
-        long start = System.nanoTime();
-        int done = 0;
-        boolean force = all || ps.ticks >= CHUNK_MAX_TICKS;
-        boolean canBuild = Bukkit.isPrimaryThread();
-        while (ps.next < order.length && canBuild) {
-            if (!force && done >= CHUNK_MIN_PER_TICK && System.nanoTime() - start >= CHUNK_BUDGET_NANOS) {
-                break;
-            }
+        long[] missing = ps.data.missing;
+        boolean give = ++ps.ticks > CHUNK_MAX_TICKS;
+        Object level = this.nms.level(this.nms.handle(player));
+        boolean sameWorld = ps.data.dimension.equals(this.nms.dimensionId(level));
+        while (!give && sameWorld && ps.next < missing.length && budget()) {
+            long key = missing[ps.next++];
+            long t0 = System.nanoTime();
+            Object packet = null;
             try {
-                SnapshotBuilder.Item item = SnapshotBuilder.chunkItem(this.nms, ps.snapshot.level(), order[ps.next]);
-                if (item != null) {
-                    ps.chunks.add(item);
-                }
+                packet = this.nms.chunkPacket(level, PacketFields.keyX(key), PacketFields.keyZ(key));
             } catch (Throwable t) {
                 this.logger.log(Level.FINE, clre20.pMonitor.config.ConsoleText.t("rec-snapshot-failed"), t);
             }
-            ps.next++;
-            done++;
-        }
-        long step = System.nanoTime() - start;
-        ps.buildNanos += step;
-        if (ps.ticks == 0) {
-            step += System.nanoTime() - ps.t0 - step;
-        }
-        ps.maxStepNanos = Math.max(ps.maxStepNanos, step);
-        ps.ticks++;
-        if (ps.next < order.length && canBuild) {
-            return;
-        }
-        // 全部產生完（或不在主執行緒而無法繼續）：寫入快照，再送出暫存的工作
-        this.pendingSnapshot = null;
-        List<SnapshotBuilder.Item> items = new ArrayList<>(ps.snapshot.items());
-        items.addAll(ps.snapshot.chunkIndex(), ps.chunks);
-        writeSnapshotItems(items);
-        submit(this.writer::endSnapshot);
-        List<IoTask> later = new ArrayList<>(this.deferred);
-        this.deferred.clear();
-        // 計分板、王者血條等在快照後再送一次（Flashback 載入第一個快照時會漏掉）
-        List<Object> replay = new ArrayList<>(ps.snapshot.replayAfter());
-        if (!replay.isEmpty()) {
-            Object codec = this.state.playCodec();
-            submit(() -> {
-                for (Object pk : replay) {
-                    this.writer.gamePacket(this.nms.encode(codec, pk));
+            BUDGET_USED.addAndGet(System.nanoTime() - t0);
+            if (packet == null) {
+                continue;
+            }
+            synchronized (this.state) {
+                ChunkImage known = this.images.get(key);
+                if (!this.state.hasChunk(key) || known != null && !known.rebuild) {
+                    // 等待期間玩家已經離開，或伺服器剛好送來新的
+                    continue;
                 }
-            });
+                ChunkImage image = new ChunkImage();
+                this.images.put(key, image);
+                ps.data.chunks.add(new SnapshotBuilder.ChunkRef(key, image, new byte[0][]));
+                Object chunk = packet;
+                Object codec = this.state.playCodec();
+                direct(() -> image.index = this.writer.storeChunk(this.nms.encode(codec, chunk)), 0);
+            }
         }
-        for (IoTask t : later) {
-            submit(t);
-        }
-        long ms = ps.buildNanos / 1_000_000;
-        if (ms >= SLOW_SNAPSHOT_MS) {
-            Log.info("snapshot-slow", "player", this.playerName, "ms", ms, "ticks", ps.ticks,
-                "max", ps.maxStepNanos / 1_000_000, "items", items.size(), "chunks", ps.chunks.size());
+        if (give || !sameWorld || ps.next >= missing.length) {
+            synchronized (this.state) {
+                if (this.pending == ps) {
+                    if (sameWorld) {
+                        completeSnapshot();
+                    } else if (settleSnapshot()) {
+                        // 已經換世界：下一個 tick 用新世界重新換段
+                        this.segmentTicks = this.segmentLimit;
+                    }
+                }
+            }
         }
     }
 
+    /** 全部錄製共用的時間額度。 */
+    private static boolean budget() {
+        long slot = System.nanoTime() / 50_000_000L;
+        long old = BUDGET_SLOT.get();
+        if (old != slot && BUDGET_SLOT.compareAndSet(old, slot)) {
+            BUDGET_USED.set(0);
+        }
+        return BUDGET_USED.get() < CHUNK_BUDGET_NANOS;
+    }
 
-    private void writeSnapshotItems(List<SnapshotBuilder.Item> items) {
+    /** 寫出快照，接著是等待期間暫存的內容（需持有鎖）。 */
+    private void completeSnapshot() {
+        PendingSnapshot ps = this.pending;
+        this.pending = null;
         Object codec = this.state.playCodec();
-        Object configCodec = this.nms.configCodec();
-        // 分批送出，避免單一任務太大
-        List<SnapshotBuilder.Item> batch = new ArrayList<>(items);
+        boolean force = this.gap && this.segmentOpen;
+        this.gap = false;
+        this.segmentOpen = true;
         submit(() -> {
-            for (SnapshotBuilder.Item item : batch) {
-                switch (item.type()) {
-                    case CONFIG -> this.writer.configurationPacket(this.nms.encode(configCodec, item.packet()));
-                    case GAME -> this.writer.gamePacket(this.nms.encode(codec, item.packet()));
-                    case CHUNK -> this.writer.chunk(this.nms.encode(codec, item.packet()));
-                    case RAW -> this.writer.action(item.action(), item.raw());
-                }
-            }
-        });
-    }
-
-    // ================================================================ 擷取（Netty 執行緒，持有 ClientState 鎖）
-
-    public void capture(Object packet, Object codec) {
-        if (!this.accepting || this.suspended || codec == null) {
-            return;
-        }
-        PacketClasses p = this.nms.packets;
-        Class<?> c = packet.getClass();
-        try {
-            switch (p.kind(c)) {
-                case WRITE -> {
-                    if (c == p.respawn) {
-                        this.resetLocal = true;
-                    }
-                    this.queue.add(new Captured(KIND_GAME, this.nms.encode(codec, packet)));
-                }
-                case CHUNK -> this.queue.add(new Captured(KIND_CHUNK, this.nms.encode(codec, packet)));
-                case PLAYER_CHAT -> {
-                    Object converted = this.nms.convertPlayerChat(packet);
-                    if (converted != null) {
-                        this.queue.add(new Captured(KIND_GAME, this.nms.encode(codec, converted)));
-                    }
-                }
-                default -> {
-                }
-            }
-        } catch (Throwable t) {
-            // 單一封包編碼失敗不影響錄製
-            this.logger.log(Level.FINE, clre20.pMonitor.config.ConsoleText.t("rec-packet-failed", "packet", c.getSimpleName()), t);
+            this.writer.endSegment();
+            this.file.writeInfo(RecordingFile.Status.RECORDING, this.writer.totalTicks(), this.startMillis, System.currentTimeMillis());
+            this.writer.beginSegment(SnapshotBuilder.encode(this.nms, codec, ps.data), force);
+            this.writer.actions(SnapshotBuilder.encodeAfter(this.nms, codec, ps.data), 0);
+        }, 0);
+        for (Runnable r : ps.held) {
+            this.io.execute(r);
         }
     }
 
-    // ================================================================ 每 tick（主執行緒）
-
-    /** @return false 表示錄製已因錯誤中止。 */
-    public boolean tick(Player player) {
-        if (!this.started || this.stopped) {
-            return true;
-        }
-        if (this.error.get() != null) {
+    /**
+     * 等不到區塊補齊就得結束（停止、暫停、換世界）：有前一段時放棄這次快照，內容接在前一段後面，
+     * 才不會留下缺區塊的段落；沒有前一段時只能用現有的內容開始（需持有鎖）。
+     *
+     * @return true 表示快照已放棄
+     */
+    private boolean settleSnapshot() {
+        PendingSnapshot ps = this.pending;
+        if (ps == null) {
             return false;
         }
-        // 玩家重新進入設定階段（例如伺服器要求重新設定）：暫停，回到遊戲後重建快照
-        if (!this.state.isPlaying()) {
-            if (!this.suspended) {
-                advanceSnapshot(true);
-                this.suspended = true;
-                this.queue.clear();
-            }
-            return true;
+        if (!this.segmentOpen || ps.next >= ps.data.missing.length) {
+            completeSnapshot();
+            return false;
         }
-        if (this.suspended) {
-            rollover(player);
-            this.suspended = false;
-            return true;
-        }
-
-        advanceSnapshot(false);
-        drain();
-        try {
-            writeLocal(player);
-            writePositions(player);
-        } catch (Throwable t) {
-            this.logger.log(Level.FINE, clre20.pMonitor.config.ConsoleText.t("rec-action-failed"), t);
-        }
-        flushSynthesized();
-        submit(this.writer::nextTick);
-        this.ticks++;
-        this.segmentTicks++;
-        if (this.ticks % 20 == 0) {
-            submit(this.writer::flush);
-        }
-        if (this.segmentTicks >= FlashbackFormat.TICKS_PER_SEGMENT) {
-            rollover(player);
+        this.pending = null;
+        for (Runnable r : ps.held) {
+            this.io.execute(r);
         }
         return true;
     }
 
-    /** 結束目前段落並以新快照開始下一段。 */
-    private void rollover(Player player) {
+    // ================================================================ 擷取（網路執行緒，持有 ClientState 鎖）
+
+    public void capture(Object packet, PacketClasses.Info info, Object codec) {
+        if (!this.accepting || this.suspended || codec == null) {
+            return;
+        }
+        switch (info.kind()) {
+            case WRITE -> {
+                if (info.op() == PacketClasses.Op.RESPAWN) {
+                    this.resetLocal = true;
+                }
+                int start = this.block.writerIndex();
+                if (write(codec, packet) && info.change() != PacketClasses.BlockChange.NONE) {
+                    // 動作編號 1 位元組 + 長度 4 位元組之後就是封包內容
+                    try {
+                        remember(info.change(), start + 5);
+                    } catch (RuntimeException e) {
+                        // 內容看不懂就不能沿用已知的區塊，下次快照全部改用伺服器現況
+                        packetFailed(packet, e);
+                        this.images.values().forEach(ChunkImage::markRebuild);
+                    }
+                }
+            }
+            case CHUNK -> {
+                byte[] data;
+                try {
+                    data = this.nms.encode(codec, packet);
+                } catch (Throwable t) {
+                    packetFailed(packet, t);
+                    return;
+                }
+                ChunkImage image = new ChunkImage();
+                this.images.put(this.nms.fields.chunkKey(packet), image);
+                flushBlock();
+                submit(() -> image.index = this.writer.chunk(data), data.length);
+            }
+            case PLAYER_CHAT -> {
+                Object converted;
+                try {
+                    converted = this.nms.convertPlayerChat(packet);
+                } catch (Throwable t) {
+                    packetFailed(packet, t);
+                    return;
+                }
+                if (converted != null) {
+                    write(codec, converted);
+                }
+            }
+            default -> {
+            }
+        }
+        if (this.block.writerIndex() >= BLOCK_SIZE) {
+            flushBlock();
+        }
+    }
+
+    private boolean write(Object codec, Object packet) {
+        int mark = this.block.writerIndex();
+        try {
+            int length = SnapshotBuilder.begin(this.block, FlashbackFormat.GAME_PACKET);
+            this.nms.encodeTo(codec, this.block, packet);
+            SnapshotBuilder.end(this.block, length);
+            return true;
+        } catch (Throwable t) {
+            this.block.writerIndex(mark);
+            packetFailed(packet, t);
+            return false;
+        }
+    }
+
+    /** 單一封包編碼失敗不影響錄製。 */
+    private void packetFailed(Object packet, Throwable t) {
+        if (this.logger.isLoggable(Level.FINE)) {
+            this.logger.log(Level.FINE, clre20.pMonitor.config.ConsoleText.t("rec-packet-failed", "packet", packet.getClass().getSimpleName()), t);
+        }
+    }
+
+    /** 記下區塊的變化，下一次快照直接引用（直接讀剛編碼好的封包內容，不必再解析物件）。 */
+    private void remember(PacketClasses.BlockChange change, int start) {
+        ByteBuf in = this.block.slice(start, this.block.writerIndex() - start);
+        FlashbackFormat.readVarInt(in);
+        long chunk;
+        Object key;
+        switch (change) {
+            case BLOCK, BLOCK_ENTITY -> {
+                long pos = in.readLong();
+                chunk = PacketFields.key((int) (pos >> 38) >> 4, (int) (pos << 26 >> 38) >> 4);
+                key = change == PacketClasses.BlockChange.BLOCK ? new BlockKey(pos) : new BlockEntityKey(pos);
+            }
+            case SECTION -> {
+                long section = in.readLong();
+                chunk = PacketFields.key((int) (section >> 42), (int) (section << 22 >> 42));
+                long hash = 1;
+                for (int n = FlashbackFormat.readVarInt(in); n > 0; n--) {
+                    hash = hash * 0x9E3779B97F4A7C15L + (readVarLong(in) & 0xFFF) + 1;
+                }
+                key = new SectionKey(section, hash);
+            }
+            case LIGHT -> {
+                chunk = PacketFields.key(FlashbackFormat.readVarInt(in), FlashbackFormat.readVarInt(in));
+                key = new LightKey(lightSections(in));
+            }
+            default -> {
+                // 生態域：很少發生，直接改用伺服器現況
+                for (int n = FlashbackFormat.readVarInt(in); n > 0; n--) {
+                    ChunkImage image = this.images.get(in.readLong());
+                    if (image != null) {
+                        image.markRebuild();
+                    }
+                    in.skipBytes(FlashbackFormat.readVarInt(in));
+                }
+                return;
+            }
+        }
+        ChunkImage image = this.images.get(chunk);
+        if (image != null) {
+            byte[] data = new byte[this.block.writerIndex() - start];
+            this.block.getBytes(start, data);
+            image.add(key, data);
+        }
+    }
+
+    /** 位元集合的單位：26.x 是位元組，更早的版本是 long。第一次遇到時由內容判斷。 */
+    private static volatile int bitSetUnit;
+
+    /** 這個光照封包更新了哪些區段（四個位元集合的雜湊）；相同區段的新封包會取代舊的。 */
+    private static long lightSections(ByteBuf in) {
+        int start = in.readerIndex();
+        int known = bitSetUnit;
+        for (int unit : known != 0 ? new int[]{known} : new int[]{1, 8}) {
+            in.readerIndex(start);
+            try {
+                long hash = 1;
+                for (int mask = 0; mask < 4; mask++) {
+                    for (int n = FlashbackFormat.readVarInt(in) * unit; n > 0; n--) {
+                        hash = hash * 0x9E3779B97F4A7C15L + in.readByte() + 1;
+                    }
+                    hash = hash * 31 + mask;
+                }
+                for (int layer = 0; layer < 2; layer++) {
+                    for (int n = FlashbackFormat.readVarInt(in); n > 0; n--) {
+                        in.skipBytes(FlashbackFormat.readVarInt(in));
+                    }
+                }
+                if (!in.isReadable()) {
+                    bitSetUnit = unit;
+                    return hash;
+                }
+            } catch (IndexOutOfBoundsException | IllegalArgumentException | IllegalStateException e) {
+                // 單位不對，換另一種
+            }
+        }
+        throw new IllegalStateException("light");
+    }
+
+    private static long readVarLong(ByteBuf in) {
+        long value = 0;
+        int shift = 0;
+        byte b;
+        do {
+            b = in.readByte();
+            value |= (long) (b & 0x7F) << shift;
+            shift += 7;
+        } while ((b & 0x80) != 0 && shift < 70);
+        return value;
+    }
+
+    /** 玩家的客戶端丟掉了這個區塊（持有鎖時由 ClientState 呼叫）。 */
+    public void forgetChunk(long key) {
+        this.images.remove(key);
+    }
+
+    public void forgetAllChunks() {
+        this.images.clear();
+    }
+
+    // ================================================================ 每 tick（玩家所在的執行緒）
+
+    /** @return false 表示錄製已因錯誤中止。 */
+    public boolean tick(Player player) {
         long t0 = System.nanoTime();
-        advanceSnapshot(true);
-        SnapshotBuilder.Result snapshot = SnapshotBuilder.build(this.nms, player, this.state, () -> {
-            drain();
-            submit(this.writer::endSegment);
-            submit(this.writer::beginSegment);
-            submit(this.writer::beginSnapshot);
-        }, true);
-        this.lastPositions.clear();
-        this.lastPositions.putAll(snapshot.positions());
-        initLocal(player);
-        this.segmentTicks = 0;
-        beginSnapshotBody(snapshot, t0);
-        long now = System.currentTimeMillis();
-        submit(() -> this.file.writeInfo(RecordingFile.Status.RECORDING, this.writer.totalTicks(), this.startMillis, now));
+        try {
+            return tick0(player);
+        } finally {
+            Perf.tick(System.nanoTime() - t0);
+        }
     }
 
-    private void drain() {
-        List<Captured> batch = new ArrayList<>();
-        Captured c;
-        while ((c = this.queue.poll()) != null) {
-            batch.add(c);
-        }
-        if (batch.isEmpty()) {
-            return;
-        }
-        submit(() -> {
-            for (Captured cap : batch) {
-                if (cap.kind == KIND_CHUNK) {
-                    this.writer.chunk(cap.data);
-                } else {
-                    this.writer.gamePacket(cap.data);
-                }
+    private boolean tick0(Player player) {
+        synchronized (this.state) {
+            if (!this.started || this.stopped) {
+                return true;
             }
-        });
+            if (this.error.get() != null) {
+                return false;
+            }
+            // 玩家重新進入設定階段（例如伺服器要求重新設定）、或磁碟跟不上：暫停，之後重建快照
+            boolean playing = this.state.isPlaying();
+            if (!playing || overrun()) {
+                suspend();
+                return true;
+            }
+            if (this.suspended) {
+                this.suspended = false;
+                snapshot(player);
+            }
+        }
+        advance(player);
+        synchronized (this.state) {
+            if (this.stopped || this.suspended) {
+                return true;
+            }
+            try {
+                writeLocal(player);
+                writePositions(player);
+            } catch (Throwable t) {
+                this.logger.log(Level.FINE, clre20.pMonitor.config.ConsoleText.t("rec-action-failed"), t);
+            }
+            FlashbackFormat.writeVarInt(this.block, FlashbackFormat.NEXT_TICK);
+            this.block.writeInt(0);
+            this.ticks++;
+            this.segmentTicks++;
+            if (++this.blockTicks >= BLOCK_TICKS || this.block.writerIndex() >= BLOCK_SIZE) {
+                flushBlock();
+            }
+            if (this.segmentTicks >= this.segmentLimit && this.pending == null) {
+                this.segmentLimit = FlashbackFormat.TICKS_PER_SEGMENT;
+                snapshot(player);
+            }
+        }
+        return true;
     }
 
-    private void flushSynthesized() {
-        if (this.synthesized.isEmpty()) {
+    /** 等待寫入的資料是否太多；暫停中則要等降到夠低才算恢復。 */
+    private boolean overrun() {
+        long waiting = this.backlog.get();
+        if (this.overrun) {
+            this.overrun = waiting > RESUME_BACKLOG;
+        } else if (waiting > MAX_BACKLOG || waiting > RESUME_BACKLOG && TOTAL_BACKLOG.get() > MAX_TOTAL_BACKLOG) {
+            this.overrun = true;
+            Log.warn("write-overrun", "player", this.playerName, "size", waiting / (1024 * 1024));
+        }
+        return this.overrun;
+    }
+
+    private void suspend() {
+        if (this.suspended) {
             return;
         }
-        List<Object> batch = new ArrayList<>(this.synthesized);
-        this.synthesized.clear();
-        Object codec = this.state.playCodec();
+        settleSnapshot();
+        flushBlock();
+        this.suspended = true;
+        this.gap = true;
+        // 暫停期間的區塊變化沒有記錄，恢復時改用伺服器現況
+        this.images.clear();
+    }
+
+    /** 把目前的緩衝交給寫檔執行緒（需持有鎖）。 */
+    private void flushBlock() {
+        int size = this.block.readableBytes();
+        int n = this.blockTicks;
+        if (size == 0) {
+            return;
+        }
+        ByteBuf out = this.block;
+        this.block = Unpooled.buffer(Math.max(4096, Math.min(BLOCK_SIZE, size + size / 4)));
+        this.blockTicks = 0;
+        boolean sync = ++this.blocks % SYNC_BLOCKS == 0;
         submit(() -> {
-            for (Object pk : batch) {
-                if (pk instanceof byte[] raw) {
-                    this.writer.action(FlashbackFormat.MOVE_ENTITIES, raw);
-                } else {
-                    this.writer.gamePacket(this.nms.encode(codec, pk));
-                }
+            this.writer.actions(out, n);
+            if (sync) {
+                this.writer.sync();
             }
-        });
+        }, size);
     }
 
     // ================================================================ 玩家本身
@@ -383,16 +605,19 @@ public final class Recorder {
         for (int i = 0; i < 9; i++) {
             this.lastHotbar[i] = this.nms.copyItem(this.nms.hotbarItem(sp, i));
         }
+        this.lastInventory = this.nms.inventoryChanges(sp);
         this.lastHeldSlot = player.getInventory().getHeldItemSlot();
         this.lastDestroy = this.nms.destroyProgress(sp);
         int[] swing = this.nms.swing().state(sp);
         this.wasSwinging = swing[0] != 0;
         this.lastSwingTime = swing[1];
+        this.lastSelf[0] = Double.NaN;
         this.resetLocal = false;
     }
 
     private void writeLocal(Player player) {
         Object sp = this.nms.handle(player);
+        Object codec = this.state.playCodec();
         int selfId = this.nms.entityId(sp);
         if (this.resetLocal) {
             // 重生後 Flashback 會重建玩家實體，裝備與快捷欄要重送
@@ -400,36 +625,20 @@ public final class Recorder {
             java.util.Arrays.fill(this.lastEquipment, null);
             java.util.Arrays.fill(this.lastHotbar, null);
             this.lastHeldSlot = -1;
+            this.lastInventory = -1;
+            this.lastSelf[0] = Double.NaN;
         }
 
-        // 裝備（伺服器不會把自己的裝備變化送給自己）
-        Object[] slots = this.nms.equipmentSlots();
-        List<Object[]> changed = new ArrayList<>();
-        for (int i = 0; i < slots.length; i++) {
-            Object item = this.nms.itemBySlot(sp, slots[i]);
-            if (this.lastEquipment[i] == null || !this.nms.itemsMatch(this.lastEquipment[i], item)) {
-                Object copy = this.nms.copyItem(item);
-                this.lastEquipment[i] = copy;
-                changed.add(new Object[]{slots[i], copy});
-            }
-        }
-        if (!changed.isEmpty()) {
-            this.synthesized.add(this.nms.equipmentPacket(selfId, changed));
-        }
-
-        // 快捷欄與手持欄位（回放時的第一人稱畫面）
-        for (int i = 0; i < 9; i++) {
-            Object item = this.nms.hotbarItem(sp, i);
-            if (this.lastHotbar[i] == null || !this.nms.itemsMatch(this.lastHotbar[i], item)) {
-                Object copy = this.nms.copyItem(item);
-                this.lastHotbar[i] = copy;
-                this.synthesized.add(this.nms.playerInventoryPacket(i, copy));
-            }
-        }
         int held = player.getInventory().getHeldItemSlot();
+        int inventory = this.nms.inventoryChanges(sp);
+        // 有變動才逐格比對；另外每秒比對一次，涵蓋沒有計數的改法（例如插件直接改物品內容）
+        if (inventory != this.lastInventory || held != this.lastHeldSlot || (this.ticks + selfId) % 20 == 0) {
+            this.lastInventory = inventory;
+            writeItems(sp, codec, selfId);
+        }
         if (held != this.lastHeldSlot) {
             this.lastHeldSlot = held;
-            this.synthesized.add(this.nms.heldSlotPacket(held));
+            write(codec, this.nms.heldSlotPacket(held));
         }
 
         // 挖掘進度（伺服器只送給其他玩家）
@@ -438,7 +647,7 @@ public final class Recorder {
             || (destroy[3] >= 0 && (destroy[0] != this.lastDestroy[0] || destroy[1] != this.lastDestroy[1] || destroy[2] != this.lastDestroy[2]));
         if (destroyChanged) {
             int[] pos = destroy[3] >= 0 ? destroy : this.lastDestroy;
-            this.synthesized.add(this.nms.blockDestructionPacket(selfId, pos[0], pos[1], pos[2], destroy[3]));
+            write(codec, this.nms.blockDestructionPacket(selfId, pos[0], pos[1], pos[2], destroy[3]));
             this.lastDestroy = destroy;
         }
 
@@ -448,122 +657,117 @@ public final class Recorder {
         if (swinging && (!this.wasSwinging || this.lastSwingTime > swing[1])) {
             Object pk = this.nms.swing().packet(sp, selfId);
             if (pk != null) {
-                this.synthesized.add(pk);
+                write(codec, pk);
             }
         }
         this.wasSwinging = swinging;
         this.lastSwingTime = swing[1];
     }
 
-    /** 方塊被這位玩家破壞（主執行緒，由事件呼叫）。 */
-    public void onBlockBreak(Block block) {
-        if (!this.started || this.stopped || this.suspended) {
-            return;
+    private void writeItems(Object sp, Object codec, int selfId) {
+        // 裝備（伺服器不會把自己的裝備變化送給自己）
+        Object[] slots = this.nms.equipmentSlots();
+        List<Object[]> changed = null;
+        for (int i = 0; i < slots.length; i++) {
+            Object item = this.nms.itemBySlot(sp, slots[i]);
+            if (this.lastEquipment[i] == null || !this.nms.itemsMatch(this.lastEquipment[i], item)) {
+                Object copy = this.nms.copyItem(item);
+                this.lastEquipment[i] = copy;
+                if (changed == null) {
+                    changed = new ArrayList<>();
+                }
+                changed.add(new Object[]{slots[i], copy});
+            }
         }
-        try {
-            this.synthesized.add(this.nms.blockBreakEffect(block));
-        } catch (Throwable t) {
-            this.logger.log(Level.FINE, clre20.pMonitor.config.ConsoleText.t("rec-break-failed"), t);
+        if (changed != null) {
+            write(codec, this.nms.equipmentPacket(selfId, changed));
+        }
+        // 快捷欄（回放時的第一人稱畫面）
+        for (int i = 0; i < 9; i++) {
+            Object item = this.nms.hotbarItem(sp, i);
+            if (this.lastHotbar[i] == null || !this.nms.itemsMatch(this.lastHotbar[i], item)) {
+                Object copy = this.nms.copyItem(item);
+                this.lastHotbar[i] = copy;
+                write(codec, this.nms.playerInventoryPacket(i, copy));
+            }
         }
     }
 
-    /** 這位玩家放置了方塊（主執行緒，由事件呼叫）。 */
+    /** 方塊被這位玩家破壞（玩家所在的執行緒，由事件呼叫）。 */
+    public void onBlockBreak(Block block) {
+        effect(() -> this.nms.blockBreakEffect(block), "rec-break-failed");
+    }
+
+    /** 這位玩家放置了方塊（玩家所在的執行緒，由事件呼叫）。 */
     public void onBlockPlace(Block block) {
-        if (!this.started || this.stopped || this.suspended) {
-            return;
-        }
-        try {
-            this.synthesized.add(this.nms.blockPlaceSound(block, ThreadLocalRandom.current().nextLong()));
-        } catch (Throwable t) {
-            this.logger.log(Level.FINE, clre20.pMonitor.config.ConsoleText.t("rec-place-failed"), t);
+        effect(() -> this.nms.blockPlaceSound(block, ThreadLocalRandom.current().nextLong()), "rec-place-failed");
+    }
+
+    private void effect(java.util.function.Supplier<Object> packet, String errorKey) {
+        synchronized (this.state) {
+            if (!this.started || this.stopped || this.suspended) {
+                return;
+            }
+            try {
+                write(this.state.playCodec(), packet.get());
+            } catch (Throwable t) {
+                this.logger.log(Level.FINE, clre20.pMonitor.config.ConsoleText.t(errorKey), t);
+            }
         }
     }
 
     // ================================================================ 實體位置
 
     /**
-     * 每 tick 寫入有變動的實體位置。伺服器上存在的實體直接讀伺服器的精確位置，
-     * 只存在於封包中的實體（全息圖、NPC）用封包推算的位置。
+     * 寫入有變動的位置。其他實體用送給玩家的封包推算（跟 Flashback 自己錄影時相同，就是客戶端看到的位置），
+     * 只有玩家本人要讀伺服器。
      */
     private void writePositions(Player player) {
         Object sp = this.nms.handle(player);
         Object level = this.nms.level(sp);
-        int selfId = this.nms.entityId(sp);
-        String dimension = this.nms.dimensionId(level);
-        List<double[]> changed = new ArrayList<>();
-
-        Map<Integer, double[]> fakeById = null;
-        int[] ids;
-        synchronized (this.state) {
-            // 在同一把鎖內先把已擷取的封包排進檔案，再讀實體列表：
-            // 網路執行緒是在這把鎖內更新狀態並擷取封包的，這樣列表裡的實體一定已經寫過新增封包
-            drain();
-            if (!dimension.equals(this.state.dimension())) {
-                // 玩家剛換維度，換維度的封包還沒送出：等客戶端也換過去再記錄位置
-                return;
+        if (level != this.lastLevel) {
+            this.lastLevel = level;
+            this.lastDimension = this.nms.dimensionId(level);
+        }
+        String dimension = this.state.dimension() == null ? this.lastDimension : this.state.dimension();
+        // 玩家剛換維度，換維度的封包還沒送出：等客戶端也換過去再記錄自己的位置
+        boolean self = this.lastDimension.equals(dimension) && selfMoved(sp);
+        List<ClientState.EntityState> moved = this.state.movedEntities();
+        int count = self ? 1 : 0;
+        for (int i = 0; i < moved.size(); i++) {
+            if (!moved.get(i).isRemoved()) {
+                count++;
             }
-            ids = this.state.entityIds();
-            for (int id : ids) {
-                ClientState.EntityState e = this.state.entity(id);
-                if (e != null && e.moved) {
-                    e.moved = false;
-                    if (fakeById == null) {
-                        fakeById = new HashMap<>();
-                    }
-                    fakeById.put(id, new double[]{e.pos[0], e.pos[1], e.pos[2], e.pos[3], e.pos[4], e.pos[5], e.onGround ? 1 : 0});
+        }
+        if (count > 0) {
+            int length = SnapshotBuilder.begin(this.block, FlashbackFormat.MOVE_ENTITIES);
+            SnapshotBuilder.moveHeader(this.block, dimension, count);
+            if (self) {
+                SnapshotBuilder.moveEntry(this.block, this.nms.entityId(sp), this.lastSelf, this.lastSelfGround);
+            }
+            for (int i = 0; i < moved.size(); i++) {
+                ClientState.EntityState e = moved.get(i);
+                if (!e.isRemoved()) {
+                    SnapshotBuilder.moveEntry(this.block, e.id, e.pos, e.onGround);
                 }
             }
+            SnapshotBuilder.end(this.block, length);
         }
-        long stamp = ++this.positionStamp;
-        checkPosition(changed, stamp, selfId, this.nms.x(sp), this.nms.y(sp), this.nms.z(sp),
-            this.nms.yRot(sp), this.nms.xRot(sp), this.nms.headRot(sp), this.nms.onGround(sp));
-        for (int id : ids) {
-            if (id == selfId) {
-                continue;
-            }
-            Object e = this.nms.entityById(level, id);
-            if (e != null) {
-                checkPosition(changed, stamp, id, this.nms.x(e), this.nms.y(e), this.nms.z(e),
-                    this.nms.yRot(e), this.nms.xRot(e), this.nms.headRot(e), this.nms.onGround(e));
-            } else {
-                double[] f = fakeById == null ? null : fakeById.remove(id);
-                if (f != null) {
-                    checkPosition(changed, stamp, id, f[0], f[1], f[2], (float) f[3], (float) f[4], (float) f[5], f[6] != 0);
-                } else {
-                    touch(id, stamp);
-                }
-            }
-        }
-        // 移除已經不在客戶端上的實體
-        this.lastPositions.values().removeIf(last -> last[7] != stamp);
-        if (!changed.isEmpty()) {
-            this.synthesized.add(SnapshotBuilder.moveEntities(dimension, changed));
-        }
+        this.state.clearMoved();
     }
 
-    /** 實體仍存在但這 tick 沒有新位置（封包實體沒移動）：只更新存在標記。 */
-    private void touch(int id, long stamp) {
-        double[] last = this.lastPositions.get(id);
-        if (last != null) {
-            last[7] = stamp;
-        }
-    }
-
-    /** 位置或角度有變才加入 changed；lastPositions 的值為 [x, y, z, yRot, xRot, headRot, onGround, 存在標記]。 */
-    private void checkPosition(List<double[]> changed, long stamp, int id, double x, double y, double z,
-                               float yRot, float xRot, float headRot, boolean onGround) {
-        double og = onGround ? 1 : 0;
-        double[] last = this.lastPositions.get(id);
-        if (last != null) {
-            last[7] = stamp;
-            if (last[0] == x && last[1] == y && last[2] == z && last[3] == yRot && last[4] == xRot
-                && last[5] == headRot && last[6] == og) {
-                return;
-            }
-        } else {
-            last = new double[8];
-            last[7] = stamp;
-            this.lastPositions.put(id, last);
+    private boolean selfMoved(Object sp) {
+        double[] last = this.lastSelf;
+        double x = this.nms.x(sp);
+        double y = this.nms.y(sp);
+        double z = this.nms.z(sp);
+        float yRot = this.nms.yRot(sp);
+        float xRot = this.nms.xRot(sp);
+        float headRot = this.nms.headRot(sp);
+        boolean onGround = this.nms.onGround(sp);
+        if (last[0] == x && last[1] == y && last[2] == z && last[3] == yRot && last[4] == xRot && last[5] == headRot
+            && this.lastSelfGround == onGround) {
+            return false;
         }
         last[0] = x;
         last[1] = y;
@@ -571,74 +775,96 @@ public final class Recorder {
         last[3] = yRot;
         last[4] = xRot;
         last[5] = headRot;
-        last[6] = og;
-        changed.add(new double[]{id, x, y, z, yRot, xRot, headRot, og});
+        this.lastSelfGround = onGround;
+        return true;
     }
 
     // ================================================================ 結束
 
-    /** 停止錄製並在背景完成存檔；回傳的 future 完成時檔案已壓縮好。 */
+    /** 停止錄製並在背景完成存檔；回傳的 future 完成時檔案已組成 zip。可以在任何執行緒呼叫。 */
     public CompletableFuture<RecordingFile> stop(StopReason reason) {
-        if (this.stopped) {
-            return CompletableFuture.completedFuture(this.file);
-        }
-        advanceSnapshot(true);
-        this.stopped = true;
-        this.accepting = false;
-        this.state.detach(this);
-        if (this.started && !this.suspended) {
-            drain();
+        CompletableFuture<RecordingFile> future = new CompletableFuture<>();
+        synchronized (this.state) {
+            if (this.stopped) {
+                return CompletableFuture.completedFuture(this.file);
+            }
+            settleSnapshot();
+            if (this.started && !this.suspended) {
+                flushBlock();
+            }
+            this.stopped = true;
+            this.accepting = false;
+            this.state.detach(this);
         }
         long end = System.currentTimeMillis();
-        CompletableFuture<RecordingFile> future = new CompletableFuture<>();
-        boolean failed = reason == StopReason.ERROR || this.error.get() != null;
-        try {
-            this.executor.execute(() -> {
-                try {
-                    if (this.writer.hasOpenSegment()) {
-                        this.writer.endSegment();
+        this.io.execute(() -> {
+            long t0 = System.nanoTime();
+            long packed = this.writer.bytesWritten();
+            try {
+                boolean failed = reason == StopReason.ERROR || this.error.get() != null;
+                if (this.error.get() != null) {
+                    // 寫檔中途出錯：能救多少算多少
+                    this.writer.abort();
+                    if (Recovery.recover(this.file.workDir(), this.logger) == null) {
+                        throw this.error.get();
                     }
-                    this.writer.close();
-                    RecordingFile.Status status = failed ? RecordingFile.Status.INTERRUPTED : RecordingFile.Status.COMPLETED;
-                    this.file.writeInfo(status, this.writer.totalTicks(), this.startMillis, end);
-                    this.file.finish();
-                    future.complete(this.file);
-                } catch (Throwable t) {
-                    Log.severe("save-failed", t, "file", this.file.workDir().getFileName());
-                    future.completeExceptionally(t);
+                } else {
+                    this.writer.endSegment();
+                    byte[] info = this.file.info(failed ? RecordingFile.Status.INTERRUPTED : RecordingFile.Status.COMPLETED,
+                        this.writer.totalTicks(), this.startMillis, end);
+                    this.file.finish(this.writer.finish(info));
                 }
-            });
-        } catch (Throwable t) {
-            future.completeExceptionally(t);
-        }
-        this.executor.shutdown();
+                future.complete(this.file);
+            } catch (Throwable t) {
+                this.writer.abort();
+                Log.severe("save-failed", t, "file", this.file.workDir().getFileName());
+                future.completeExceptionally(t);
+            } finally {
+                Perf.PACKED.add(Math.max(0, this.writer.bytesWritten() - packed));
+                Perf.WRITER.add(System.nanoTime() - t0);
+            }
+        });
         return future;
     }
 
-    private interface IoTask {
-        void run() throws IOException;
+    /** 依序寫檔；快照還沒完成時先暫存（需持有鎖）。 */
+    private void submit(IoTask task, long bytes) {
+        Runnable r = io(task, bytes);
+        if (this.pending != null) {
+            this.pending.held.add(r);
+        } else {
+            this.io.execute(r);
+        }
     }
 
-    private void submit(IoTask task) {
-        if (this.pendingSnapshot != null) {
-            this.deferred.add(task);
-            return;
-        }
-        if (this.executor.isShutdown()) {
-            return;
-        }
-        this.executor.execute(() -> {
-            if (this.error.get() != null) {
-                return;
-            }
+    /** 不等快照，立刻排進寫檔工作。 */
+    private void direct(IoTask task, long bytes) {
+        this.io.execute(io(task, bytes));
+    }
+
+    private Runnable io(IoTask task, long bytes) {
+        this.backlog.addAndGet(bytes);
+        TOTAL_BACKLOG.addAndGet(bytes);
+        return () -> {
+            long t0 = System.nanoTime();
+            long raw = this.writer.rawBytes();
+            long packed = this.writer.bytesWritten();
             try {
-                task.run();
+                if (this.error.get() == null) {
+                    task.run();
+                }
             } catch (Throwable t) {
                 if (this.error.compareAndSet(null, t)) {
                     Log.severe("write-failed", t, "player", this.playerName, "error", Ref.rootMessage(t));
                 }
+            } finally {
+                this.backlog.addAndGet(-bytes);
+                TOTAL_BACKLOG.addAndGet(-bytes);
+                Perf.RAW.add(Math.max(0, this.writer.rawBytes() - raw));
+                Perf.PACKED.add(Math.max(0, this.writer.bytesWritten() - packed));
+                Perf.WRITER.add(System.nanoTime() - t0);
             }
-        });
+        };
     }
 
     // ================================================================ 狀態
@@ -667,17 +893,23 @@ public final class Recorder {
         return this.writer.bytesWritten();
     }
 
-    /** 扣掉開頭快照後的錄製內容大小（用來判斷是否要依容量分段）。 */
+    /** 未壓縮的總大小。 */
+    public long rawBytes() {
+        return this.writer.rawBytes();
+    }
+
+    /** 扣掉開頭快照後的錄製內容大小，未壓縮（用來判斷是否要依容量分段）。 */
     public long contentBytes() {
         return this.writer.contentBytes();
     }
 
-    public Throwable error() {
-        return this.error.get();
+    /** 等待寫入的資料量。 */
+    public long backlogBytes() {
+        return this.backlog.get();
     }
 
-    public boolean isStarted() {
-        return this.started;
+    public Throwable error() {
+        return this.error.get();
     }
 
     public Path workDir() {

@@ -4,6 +4,7 @@ import clre20.pMonitor.util.Log;
 import clre20.pMonitor.PMonitor;
 import clre20.pMonitor.config.PluginConfig;
 import clre20.pMonitor.util.Fmt;
+import clre20.pMonitor.util.Tasks;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
@@ -46,6 +47,9 @@ public final class StorageMonitor {
      */
     private long settledUsage = -1;
     private boolean reloadedWhileBlocked;
+    private final AtomicBoolean deleting = new AtomicBoolean();
+    /** 已經沒有舊檔可刪，只能停止錄製。 */
+    private volatile boolean nothingToDelete;
 
     public StorageMonitor(PMonitor plugin, Path dir) {
         this.plugin = plugin;
@@ -78,7 +82,7 @@ public final class StorageMonitor {
         }
         // 開始量測時是否還有錄製在寫檔／存檔（此時量到的容量不能當作「存檔完成後的容量」）
         boolean busy = this.plugin.recordings().hasPendingSaves() || !this.plugin.recordings().activeRecorders().isEmpty();
-        Bukkit.getScheduler().runTaskAsynchronously(this.plugin, () -> {
+        Tasks.async(this.plugin, () -> {
             long size;
             try {
                 size = directorySize(this.dir);
@@ -86,9 +90,7 @@ public final class StorageMonitor {
                 this.checking.set(false);
             }
             long finalSize = size;
-            if (this.plugin.isEnabled()) {
-                Bukkit.getScheduler().runTask(this.plugin, () -> evaluate(finalSize, busy));
-            }
+            Tasks.global(this.plugin, () -> evaluate(finalSize, busy));
         });
     }
 
@@ -99,6 +101,16 @@ public final class StorageMonitor {
         boolean overStop = c.stopSizeBytes > 0 && total >= c.stopSizeBytes;
         boolean overWarn = c.warnSizeBytes > 0 && total >= c.warnSizeBytes;
 
+        // 已因容量停止時（當時沒有存好的檔案可刪），等存檔完成再刪最舊的，之後自動恢復
+        boolean settled = !this.plugin.recordings().isStorageBlocked()
+            || !busyAtStart && !this.plugin.recordings().hasPendingSaves() && this.plugin.recordings().activeRecorders().isEmpty();
+        if (overStop && c.deleteOldest && settled && !this.nothingToDelete) {
+            deleteOldest(total - c.stopSizeBytes * 9 / 10);
+            return;
+        }
+        if (!overStop) {
+            this.nothingToDelete = false;
+        }
         if (overStop && !this.plugin.recordings().isStorageBlocked()) {
             List<String> stopped = this.plugin.recordings().blockForStorage();
             String players = stopped.isEmpty() ? this.plugin.messages().plain("none") : String.join(this.plugin.messages().plain("list-separator"), stopped);
@@ -107,6 +119,8 @@ public final class StorageMonitor {
             this.warned = true;
             this.settledUsage = -1;
             this.reloadedWhileBlocked = false;
+            // 剛停止的錄製存檔後就有檔案可以刪
+            this.nothingToDelete = false;
             return;
         }
         if (this.plugin.recordings().isStorageBlocked()) {
@@ -120,7 +134,7 @@ public final class StorageMonitor {
             long margin = 4096;
             boolean freed = this.settledUsage >= 0 && total < this.settledUsage - margin;
             boolean limitRaised = this.reloadedWhileBlocked;
-            if (!overStop && (freed || limitRaised || c.stopSizeBytes == 0)) {
+            if (!overStop && (freed || limitRaised || c.stopSizeBytes == 0 || c.deleteOldest && settled)) {
                 this.settledUsage = -1;
                 this.reloadedWhileBlocked = false;
                 List<String> resumed = this.plugin.recordings().unblockStorage();
@@ -145,6 +159,42 @@ public final class StorageMonitor {
         } else {
             this.warned = false;
         }
+    }
+
+    /** 從最舊的錄製檔開始刪除，直到空出 bytes；沒有檔案可刪時改為停止錄製。 */
+    private void deleteOldest(long bytes) {
+        if (!this.deleting.compareAndSet(false, true)) {
+            return;
+        }
+        Tasks.async(this.plugin, () -> {
+            long freed = 0;
+            int removed = 0;
+            try {
+                List<RecordingIndex.Info> files = new java.util.ArrayList<>(this.plugin.index().all());
+                files.sort(java.util.Comparator.comparingLong(RecordingIndex.Info::start));
+                for (RecordingIndex.Info info : files) {
+                    if (freed >= bytes) {
+                        break;
+                    }
+                    try {
+                        Files.deleteIfExists(info.path());
+                        this.plugin.index().remove(info.name());
+                        freed += info.size();
+                        removed++;
+                    } catch (IOException e) {
+                        Log.warn("retention-delete-failed", "file", info.name(), "error", e.getMessage());
+                    }
+                }
+            } finally {
+                this.deleting.set(false);
+            }
+            if (removed > 0) {
+                Log.info("oldest-deleted", "count", removed, "size", Fmt.size(freed));
+            } else {
+                this.nothingToDelete = true;
+            }
+            requestCheck();
+        });
     }
 
     private String stopText(PluginConfig c) {
@@ -184,8 +234,8 @@ public final class StorageMonitor {
         return level == null ? required <= 4 : level >= required;
     }
 
-    private long opsCacheTime;
-    private Map<UUID, Integer> opsCache = new HashMap<>();
+    private volatile long opsCacheTime;
+    private volatile Map<UUID, Integer> opsCache = new HashMap<>();
 
     private Map<UUID, Integer> opLevels() {
         long now = System.currentTimeMillis();
@@ -221,7 +271,7 @@ public final class StorageMonitor {
             return;
         }
         long cutoff = System.currentTimeMillis() - days * 86_400_000L;
-        Bukkit.getScheduler().runTaskAsynchronously(this.plugin, () -> {
+        Tasks.async(this.plugin, () -> {
             int removed = 0;
             for (RecordingIndex.Info info : this.plugin.index().all()) {
                 long time = info.end() > 0 ? info.end() : info.start();

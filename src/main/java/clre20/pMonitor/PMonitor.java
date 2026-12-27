@@ -17,6 +17,8 @@ import clre20.pMonitor.ui.Menus;
 import clre20.pMonitor.update.UpdateChecker;
 import clre20.pMonitor.update.UpdateNotifier;
 import clre20.pMonitor.util.Log;
+import clre20.pMonitor.util.Perf;
+import clre20.pMonitor.util.Tasks;
 import clre20.pMonitor.web.Downloads;
 import org.bukkit.Bukkit;
 import org.bukkit.command.PluginCommand;
@@ -39,8 +41,8 @@ public final class PMonitor extends JavaPlugin implements Listener {
     /** 已測試的 Minecraft 版本（Paper）。 */
     private static final Set<String> TESTED = Set.of("1.21.11", "26.1", "26.1.1", "26.1.2", "26.2", "26.3");
 
-    private PluginConfig config;
-    private Messages messages;
+    private volatile PluginConfig config;
+    private volatile Messages messages;
     private PlayerDataStore playerData;
     private RecordingIndex index;
     private RecordingManager recordings;
@@ -91,7 +93,7 @@ public final class PMonitor extends JavaPlugin implements Listener {
         // 修復上次沒有正常結束的錄製，再建立錄製檔清單
         // （先在這裡列出，避免把之後新開始的錄製當成未完成）
         List<Path> unfinished = Recovery.findUnfinished(recordingsDir);
-        Bukkit.getScheduler().runTaskAsynchronously(this, () -> {
+        Tasks.async(this, () -> {
             for (Path work : unfinished) {
                 Log.info("recover-start", "file", work.getFileName());
                 Path zip = Recovery.recover(work, getLogger());
@@ -118,16 +120,18 @@ public final class PMonitor extends JavaPlugin implements Listener {
 
         // 插件中途載入（例如 /reload）：已在線上的玩家
         for (Player p : Bukkit.getOnlinePlayers()) {
-            if (Nms.ready()) {
-                this.taps.bind(p);
-            }
-            this.recordings.onJoin(p);
+            Tasks.onPlayer(this, p, () -> {
+                if (Nms.ready()) {
+                    this.taps.bind(p);
+                }
+                this.recordings.onJoin(p);
+            });
         }
 
-        Bukkit.getScheduler().runTaskTimer(this, this.recordings::tick, 1L, 1L);
-        Bukkit.getScheduler().runTaskTimer(this, this.storage::requestCheck, 20L * 60, 20L * 60);
-        Bukkit.getScheduler().runTaskTimer(this, this.storage::cleanupOld, 20L * 3600, 20L * 3600);
-        Bukkit.getScheduler().runTaskTimer(this, this.menus::refreshOpen, 20L, 20L);
+        Tasks.globalTimer(this, this.storage::requestCheck, 20L * 60, 20L * 60);
+        Tasks.globalTimer(this, this.storage::cleanupOld, 20L * 3600, 20L * 3600);
+        Tasks.globalTimer(this, this.menus::refreshOpen, 20L, 20L);
+        Tasks.asyncTimer(this, Perf::sample, 0, 10, java.util.concurrent.TimeUnit.SECONDS);
 
         if (getServer().getPluginManager().isPluginEnabled("HttpHub") && clre20.httpHub.api.HttpHubAPI.isAvailable()) {
             if (config().updateCheckOnStartup) clre20.httpHub.api.HttpHubAPI.registerUpdateCheck(this, clre20.pMonitor.update.UpdateChecker.REPO, getPluginMeta().getVersion(), "pmonitor.version", null);
@@ -174,6 +178,19 @@ public final class PMonitor extends JavaPlugin implements Listener {
         loadConfigs();
         this.download.onReload();
         this.storage.onReload();
+        this.recordings.onReload();
+        if (this.config.autoRecordAll) {
+            this.recordings.startAllOnline();
+        }
+    }
+
+    /** 切換「所有玩家自動錄製」並寫回 config.yml；開啟時線上玩家立刻開始錄。 */
+    public void setAutoRecordAll(boolean on) {
+        ConfigFiles.set(this, "config.yml", "recording.auto-record-all", on);
+        loadConfigs();
+        if (on) {
+            this.recordings.startAllOnline();
+        }
     }
 
     // ================================================================ 事件

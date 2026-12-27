@@ -20,6 +20,8 @@ recording:
   max-file-size-mb: 1024
   # 補上玩家自己放置方塊的音效與破壞方塊的粒子（伺服器原本不送給本人）
   record-own-block-effects: true
+  # 所有玩家每次進服都自動錄製（也可以在主介面或用 /cpm auto all on|off 切換）
+  auto-record-all: false
 
 storage:
   # 保留天數，超過自動刪除；0 = 永久
@@ -28,10 +30,20 @@ storage:
   warn-size-gb: 5
   # 總容量超過此值（GB）時，所有錄製存檔後停止；降回以下時自動恢復；0 = 不限
   stop-size-gb: 10
+  # 超過 stop-size-gb 時怎麼做：
+  #   stop          = 所有錄製存檔後停止，等管理員清出空間
+  #   delete-oldest = 從最舊的錄製檔開始刪除，不停止錄製（適合長時間自動錄製）
+  when-full: stop
   # 收到容量提醒的 OP 等級（依 ops.json）
   warn-op-level: 2
   # 超過提醒值時，每隔幾分鐘提醒一次
   warn-interval-minutes: 10
+
+performance:
+  # 寫檔執行緒數（所有錄製共用、低優先權）；0 = 依核心數自動決定（1～2 條），最多 4
+  writer-threads: 0
+  # 壓縮等級 1～9：越高檔案越小、寫檔執行緒越忙（不影響主執行緒）
+  compression-level: 3
 
 download:
   # 透過網址下載錄製檔（需要安裝 HttpHub，網址與端口由 HttpHub 決定）

@@ -16,6 +16,7 @@ PMonitor 在伺服器端錄下指定玩家收到的所有畫面資料，存成 [
 **隨時開始錄製**
 - 玩家已經在線上也能立即開始，不需要重新進服
 - 離線玩家可以設定「下次進服錄製」（只錄一次）或「每次進服自動錄製」
+- 也可以一次開啟「全部自動錄製」：所有玩家進服就錄、離線存檔，不必一個一個設定
 - 多位玩家可以同時錄製，各自產生獨立的檔案
 
 **箱子介面**
@@ -32,14 +33,18 @@ PMonitor 在伺服器端錄下指定玩家收到的所有畫面資料，存成 [
 **容量管理**
 - 兩段式容量上限：超過提醒值（預設 5 GB）通知 OP 等級 2 以上的管理員並照常錄製；超過強停值（預設 10 GB）時所有錄製正確存檔後停止
 - 刪除舊檔讓容量降回上限以下後，自動恢復錄製原本被停止的玩家
+- 長時間自動錄製可以改成 `storage.when-full: delete-oldest`：容量滿時從最舊的錄製檔開始刪除，不停止錄製
 - 超過保留天數（預設 30 天）的錄製檔自動刪除
 
 **效能**
-- 實測 15 人同時錄製，主執行緒每 tick 約 0.2～0.4 ms（每位玩家約 0.02 ms）
-- 快照分散在數個 tick 內完成，不會造成單次明顯卡頓
-- 存檔、壓縮都在背景執行緒進行
+- 實測 30 人同時錄製：主執行緒約 0.1% 核心，寫檔執行緒約 7% 核心
+- 位置與方塊變化直接取自伺服器送出的封包，不在主執行緒掃描實體或區塊
+- 每 5 分鐘的快照沿用已錄到的區塊，不會重新產生，換段時沒有明顯卡頓
+- 所有錄製共用 1～2 條低優先權的寫檔執行緒，邊錄邊壓縮；磁碟來不及寫時會暫停錄製，不會拖慢伺服器或吃光記憶體
+- `/cpm perf` 或主介面隨時查看目前花費
 
 **相容性**
+- 支援 Folia 與 [Foliage](https://github.com/clre20/Foliage) 等區域多執行緒核心
 - 已測試 ViaVersion/ViaBackwards、Geyser/Floodgate（基岩版玩家）、Velocity、Multiverse-Core、PacketEvents 與 Paper 反礦透
 - 不需要任何前置插件，下載功能需要另外安裝 [HttpHub](https://github.com/clre20/HttpHub)（所有插件共用一個 HTTP 端口）
 
@@ -59,6 +64,8 @@ PMonitor 在伺服器端錄下指定玩家收到的所有畫面資料，存成 [
 | `/cpm version` | 版本與檢查更新 | `pmonitor.version` |
 | `/cpm start <玩家>` | 開始錄製；玩家離線時改為下次進服錄製 | `pmonitor.start` |
 | `/cpm stop <玩家>` | 停止錄製並存檔；沒在錄時取消待命或關閉自動錄製 | `pmonitor.stop` |
+| `/cpm auto <玩家\|all> [on\|off]` | 切換每次進服自動錄製；`all` = 所有玩家 | `pmonitor.auto` |
+| `/cpm perf` | 錄製花費的效能 | `pmonitor.status` |
 | `/cpm status` | 錄製中與待命的玩家、目前容量 | `pmonitor.status` |
 | `/cpm list [玩家]` | 錄製檔列表 | `pmonitor.list` |
 | `/cpm download <檔名>` | 取得下載連結（需開啟下載並安裝 HttpHub） | `pmonitor.download` |
@@ -82,6 +89,10 @@ PMonitor 在伺服器端錄下指定玩家收到的所有畫面資料，存成 [
 1. `/cpm` → 點選玩家 → 開啟「每次進服自動錄製」
 2. 之後該玩家每次上線都會自動錄製，離線時自動存檔
 
+**所有玩家都自動錄製**
+1. `/cpm` → 點「全部自動錄製」（或 `/cpm auto all on`），目前在線的玩家也會立即開始錄
+2. 依硬碟空間調整 `storage.stop-size-gb`，並把 `storage.when-full` 設為 `delete-oldest`
+
 **用 Flashback 觀看並輸出 mp4**
 1. 在電腦上安裝 [Fabric](https://fabricmc.net/use/installer/)，**Minecraft 版本要和伺服器相同**
 2. 把 [Flashback](https://modrinth.com/mod/flashback) 和 [Fabric API](https://modrinth.com/mod/fabric-api) 放進 `.minecraft/mods/`
@@ -96,10 +107,14 @@ PMonitor 在伺服器端錄下指定玩家收到的所有畫面資料，存成 [
 | `recording.notify-player` | `false` | 開始／停止錄製時是否通知被錄的玩家 |
 | `recording.max-duration-minutes` | `120` | 單檔最長時間，超過自動切檔 |
 | `recording.max-file-size-mb` | `1024` | 單檔最大容量（未壓縮），超過自動切檔 |
+| `recording.auto-record-all` | `false` | 所有玩家每次進服都自動錄製 |
 | `storage.warn-size-gb` | `5` | 總容量提醒值 |
-| `storage.stop-size-gb` | `10` | 總容量強停值 |
+| `storage.stop-size-gb` | `10` | 總容量上限 |
+| `storage.when-full` | `stop` | 到達上限時：`stop` 停止錄製，`delete-oldest` 刪除最舊的錄製檔並繼續錄 |
 | `storage.retention-days` | `30` | 保留天數 |
 | `storage.warn-op-level` | `2` | 收到容量提醒的 OP 等級 |
+| `performance.writer-threads` | `0` | 寫檔執行緒數（所有錄製共用），0 = 自動，最多 4 |
+| `performance.compression-level` | `3` | 壓縮等級 1～9，越高檔案越小、寫檔執行緒越忙 |
 | `download.enabled` | `false` | 是否開啟下載連結（需要 HttpHub） |
 | `download.link-expire-minutes` | `10` | 下載連結有效時間 |
 | `update-checker.check-on-startup` | `true` | 啟動時檢查更新 |
@@ -108,13 +123,13 @@ PMonitor 在伺服器端錄下指定玩家收到的所有畫面資料，存成 [
 | `chat-input.cancel-word` | `取消` | 輸入這個字取消 |
 | `sounds.*` | | 介面音效開關與點擊、成功、失敗音效 |
 
-數值設 `0` 代表不限制。修改後執行 `/cpm reload`。
+容量、時間類的數值設 `0` 代表不限制。修改後執行 `/cpm reload`。
 
 ## 需求與注意事項
 
 - Paper 1.21.11（Java 21 以上）或 Paper 26.1～26.3（Java 25）
 - 回放檔需用與伺服器**相同 Minecraft 版本**的 Flashback 開啟
-- 錄製檔壓縮後一般約每人每分鐘 0.6～1.1 MB；錄製中的檔案是未壓縮的，請預留暫存空間
+- 錄製檔一般約每人每分鐘 0.6～2 MB（持續飛行探索新區塊時最大）；錄製中就已壓縮，不需要額外的暫存空間
 - 被錄玩家自己的腳步聲、吃東西等音效不會出現在回放中（伺服器不會送給本人）
 - 伺服器 TPS 低於 20 時，回放長度會比實際時間短
 - 基岩版玩家在回放中顯示預設皮膚
@@ -141,6 +156,7 @@ Great for investigating cheaters, reconstructing disputes, and capturing events 
 **Start any time**
 - Start recording a player who is already online, no rejoin needed
 - For offline players: "record next join" (once) or "auto-record every join"
+- Or turn on "auto-record everyone": every player is recorded from join to quit without setting them up one by one
 - Record several players at once, each to its own file
 
 **Chest GUI**
@@ -157,14 +173,18 @@ Great for investigating cheaters, reconstructing disputes, and capturing events 
 **Storage management**
 - Two-tier limit: above the warning size (default 5 GB) OPs of level 2+ are notified and recording continues; above the stop size (default 10 GB) all recordings are saved properly and stopped
 - Once old files are deleted and usage drops below the limit, the stopped players are recorded again automatically
+- For long-term automatic recording set `storage.when-full: delete-oldest`: the oldest recordings are deleted when the limit is reached and recording goes on
 - Recordings older than the retention period (default 30 days) are deleted automatically
 
 **Performance**
-- Measured with 15 players recorded at once: about 0.2–0.4 ms per tick on the main thread (about 0.02 ms per player)
-- Snapshots are spread over several ticks to avoid lag spikes
-- Saving and compression run on background threads
+- Measured with 30 players recorded at once: about 0.1% of a core on the main thread, about 7% of a core for writing
+- Positions and block changes come straight from the packets the server sends; entities and chunks are never scanned on the main thread
+- The snapshot every 5 minutes reuses chunks that are already recorded, so there is no noticeable spike
+- All recordings share 1–2 low-priority writer threads and are compressed while recording; if the disk can't keep up, recording pauses instead of slowing the server or filling memory
+- `/cpm perf` or the main menu shows the current cost at any time
 
 **Compatibility**
+- Supports Folia and other regionised servers such as [Foliage](https://github.com/clre20/Foliage)
 - Tested with ViaVersion/ViaBackwards, Geyser/Floodgate (Bedrock players), Velocity, Multiverse-Core, PacketEvents and Paper anti-xray
 - No dependencies; downloads require [HttpHub](https://github.com/clre20/HttpHub) (one shared HTTP port for all plugins)
 
@@ -184,6 +204,8 @@ Main command `/pmonitor`, alias `/cpm`. All permissions default to OP only.
 | `/cpm version` | Version and update check | `pmonitor.version` |
 | `/cpm start <player>` | Start recording; for offline players, record on next join | `pmonitor.start` |
 | `/cpm stop <player>` | Stop and save; if not recording, cancel the pending or auto recording | `pmonitor.stop` |
+| `/cpm auto <player\|all> [on\|off]` | Toggle auto-record on every join; `all` = every player | `pmonitor.auto` |
+| `/cpm perf` | Performance cost of recording | `pmonitor.status` |
 | `/cpm status` | Players being recorded or pending, current storage usage | `pmonitor.status` |
 | `/cpm list [player]` | List recordings | `pmonitor.list` |
 | `/cpm download <file>` | Get a download link (downloads enabled + HttpHub installed) | `pmonitor.download` |
@@ -207,6 +229,10 @@ Main command `/pmonitor`, alias `/cpm`. All permissions default to OP only.
 1. `/cpm` → click the player → turn on "Auto-record every join"
 2. The player is recorded every time they join and the file is saved when they leave
 
+**Record everyone automatically**
+1. `/cpm` → click "auto-record everyone" (or `/cpm auto all on`); players already online start recording immediately
+2. Set `storage.stop-size-gb` to fit your disk and `storage.when-full` to `delete-oldest`
+
 **Watch in Flashback and export mp4**
 1. Install [Fabric](https://fabricmc.net/use/installer/) on your PC — **same Minecraft version as the server**
 2. Put [Flashback](https://modrinth.com/mod/flashback) and [Fabric API](https://modrinth.com/mod/fabric-api) in `.minecraft/mods/`
@@ -221,10 +247,14 @@ Main command `/pmonitor`, alias `/cpm`. All permissions default to OP only.
 | `recording.notify-player` | `false` | Notify the recorded player on start/stop |
 | `recording.max-duration-minutes` | `120` | Max length per file before splitting |
 | `recording.max-file-size-mb` | `1024` | Max uncompressed size per file before splitting |
+| `recording.auto-record-all` | `false` | Record every player on every join |
 | `storage.warn-size-gb` | `5` | Total storage warning size |
-| `storage.stop-size-gb` | `10` | Total storage stop size |
+| `storage.stop-size-gb` | `10` | Total storage limit |
+| `storage.when-full` | `stop` | At the limit: `stop` recording, or `delete-oldest` recordings and keep recording |
 | `storage.retention-days` | `30` | Days to keep recordings |
 | `storage.warn-op-level` | `2` | OP level that receives storage warnings |
+| `performance.writer-threads` | `0` | Writer threads shared by all recordings, 0 = automatic, max 4 |
+| `performance.compression-level` | `3` | Compression 1–9; higher means smaller files and busier writer threads |
 | `download.enabled` | `false` | Enable download links (requires HttpHub) |
 | `download.link-expire-minutes` | `10` | How long a download link stays valid |
 | `update-checker.check-on-startup` | `true` | Check for updates on startup |
@@ -233,13 +263,13 @@ Main command `/pmonitor`, alias `/cpm`. All permissions default to OP only.
 | `chat-input.cancel-word` | `取消` | Word that cancels chat input |
 | `sounds.*` | | GUI sounds on/off and the click, success and fail sounds |
 
-`0` means unlimited. Run `/cpm reload` after editing.
+`0` means unlimited for size and time limits. Run `/cpm reload` after editing.
 
 ## Requirements & notes
 
 - Paper 1.21.11 (Java 21+) or Paper 26.1–26.3 (Java 25)
 - Open replays with Flashback on the **same Minecraft version** as the server
-- Compressed recordings are typically 0.6–1.1 MB per player per minute; recordings in progress are uncompressed, so leave some free space
+- Recordings are typically 0.6–2 MB per player per minute (largest while flying through new terrain); they are compressed while recording, so no extra temporary space is needed
 - The recorded player's own footsteps and eating sounds are not in the replay (the server never sends them to that player)
 - If the server runs below 20 TPS, the replay is shorter than real time
 - Bedrock players appear with the default skin in replays
