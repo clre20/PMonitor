@@ -52,6 +52,7 @@ public final class Recorder {
     /** 全部錄製合計的上限：很多人同時錄、硬碟又跟不上時，由積最多的先暫停。 */
     private static final long MAX_TOTAL_BACKLOG = Math.max(64L * 1024 * 1024, Math.min(256L * 1024 * 1024, Runtime.getRuntime().maxMemory() / 32));
     private static final AtomicLong TOTAL_BACKLOG = new AtomicLong();
+    private static final int TAB_LIST_TICKS = 20;
     /** 補產生區塊時，全部錄製合計每 50 毫秒最多用這麼多時間（毫秒）。 */
     private static final long CHUNK_BUDGET_NANOS = Math.max(1L, Long.getLong("pmonitor.chunkBudgetMs", 2L)) * 1_000_000L;
     /** 補產生區塊最多等這麼多 tick，之後略過剩下的。 */
@@ -111,6 +112,9 @@ public final class Recorder {
     private boolean segmentOpen;
     private boolean accepting;
     private boolean suspended;
+    /** 還沒寫入的 Tab 列表頁首頁尾：計分板插件每秒更新好幾次，文字又長，每秒只寫最新的一次。 */
+    private Object tabList;
+    private int tabListTicks;
     /** 暫停過，前後內容不連續：下一段播放時必須套用快照。 */
     private boolean gap;
     private boolean overrun;
@@ -205,6 +209,7 @@ public final class Recorder {
         flushBlock();
         SnapshotBuilder.Data data = SnapshotBuilder.collect(this.nms, player, this.state, this.images);
         this.state.clearMoved();
+        this.tabList = null; // 快照裡已經是最新的
         initLocal(player);
         this.segmentTicks = 0;
         this.pending = new PendingSnapshot(data);
@@ -326,6 +331,10 @@ public final class Recorder {
         }
         switch (info.kind()) {
             case WRITE -> {
+                if (info.op() == PacketClasses.Op.TAB_LIST) {
+                    this.tabList = packet;
+                    return;
+                }
                 if (info.op() == PacketClasses.Op.RESPAWN) {
                     this.resetLocal = true;
                 }
@@ -533,6 +542,11 @@ public final class Recorder {
             try {
                 writeLocal(player);
                 writePositions(player);
+                if (++this.tabListTicks >= TAB_LIST_TICKS && this.tabList != null) {
+                    write(this.state.playCodec(), this.tabList);
+                    this.tabList = null;
+                    this.tabListTicks = 0;
+                }
             } catch (Throwable t) {
                 this.logger.log(Level.FINE, clre20.pMonitor.config.ConsoleText.t("rec-action-failed"), t);
             }

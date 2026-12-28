@@ -40,6 +40,7 @@ PMonitor 在伺服器端錄下指定玩家收到的所有畫面資料，存成 [
 - 實測 30 人同時錄製：主執行緒約 0.1% 核心，寫檔執行緒約 7% 核心
 - 位置與方塊變化直接取自伺服器送出的封包，不在主執行緒掃描實體或區塊
 - 每 5 分鐘的快照沿用已錄到的區塊，不會重新產生，換段時沒有明顯卡頓
+- Tab 列表的頁首頁尾每秒最多記錄一次（取最新內容）
 - 所有錄製共用 1～2 條低優先權的寫檔執行緒，邊錄邊壓縮；磁碟來不及寫時會暫停錄製，不會拖慢伺服器或吃光記憶體
 - `/cpm perf` 或主介面隨時查看目前花費
 
@@ -129,7 +130,7 @@ PMonitor 在伺服器端錄下指定玩家收到的所有畫面資料，存成 [
 
 - Paper 1.21.11（Java 21 以上）或 Paper 26.1～26.3（Java 25）
 - 回放檔需用與伺服器**相同 Minecraft 版本**的 Flashback 開啟
-- 錄製檔一般約每人每分鐘 0.6～2 MB（持續飛行探索新區塊時最大）；錄製中就已壓縮，不需要額外的暫存空間
+- 錄製檔一般約每人每分鐘 0.6～2 MB，不斷傳送、飛行探索新區塊時可達 4 MB；錄製中就已壓縮，不需要額外的暫存空間
 - 被錄玩家自己的腳步聲、吃東西等音效不會出現在回放中（伺服器不會送給本人）
 - 伺服器 TPS 低於 20 時，回放長度會比實際時間短
 - 基岩版玩家在回放中顯示預設皮膚
@@ -180,6 +181,7 @@ Great for investigating cheaters, reconstructing disputes, and capturing events 
 - Measured with 30 players recorded at once: about 0.1% of a core on the main thread, about 7% of a core for writing
 - Positions and block changes come straight from the packets the server sends; entities and chunks are never scanned on the main thread
 - The snapshot every 5 minutes reuses chunks that are already recorded, so there is no noticeable spike
+- The tab list header and footer are recorded at most once per second (latest content)
 - All recordings share 1–2 low-priority writer threads and are compressed while recording; if the disk can't keep up, recording pauses instead of slowing the server or filling memory
 - `/cpm perf` or the main menu shows the current cost at any time
 
@@ -269,7 +271,7 @@ Main command `/pmonitor`, alias `/cpm`. All permissions default to OP only.
 
 - Paper 1.21.11 (Java 21+) or Paper 26.1–26.3 (Java 25)
 - Open replays with Flashback on the **same Minecraft version** as the server
-- Recordings are typically 0.6–2 MB per player per minute (largest while flying through new terrain); they are compressed while recording, so no extra temporary space is needed
+- Recordings are typically 0.6–2 MB per player per minute, up to 4 MB while constantly teleporting or flying through new terrain; they are compressed while recording, so no extra temporary space is needed
 - The recorded player's own footsteps and eating sounds are not in the replay (the server never sends them to that player)
 - If the server runs below 20 TPS, the replay is shorter than real time
 - Bedrock players appear with the default skin in replays
