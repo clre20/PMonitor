@@ -2,6 +2,7 @@ package clre20.pMonitor.record;
 
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
+import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import io.netty.buffer.ByteBuf;
 import it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap;
@@ -36,6 +37,16 @@ public final class FlashbackWriter {
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
     static final String CHUNK_DIR = "level_chunk_caches";
 
+    /** 時間軸標記的顏色（Flashback 換維度標記用的紫色）。 */
+    private static final int MARKER_COLOUR = 0xAA00AA;
+    /** 一個檔案最多幾個標記；這麼多 tick 內接連傳送只留最後一個。 */
+    private static final int MAX_MARKERS = 500;
+    private static final int MARKER_MERGE_TICKS = 40;
+
+    /** 時間軸標記：點下去時鏡頭會移到這個位置。 */
+    record Marker(float x, float y, float z, String dimension, String text) {
+    }
+
     private final Path dir;
     private final int level;
 
@@ -50,6 +61,7 @@ public final class FlashbackWriter {
     /** 與前一段不連續（中間暫停過），連續播放時也要套用快照的段落。 */
     private final java.util.Set<String> forced = new java.util.HashSet<>();
     private int totalTicks;
+    private final java.util.TreeMap<Integer, Marker> markers = new java.util.TreeMap<>();
 
     private final List<ZipAssembler.Entry> done = new ArrayList<>();
     private volatile long doneRaw;
@@ -198,6 +210,18 @@ public final class FlashbackWriter {
         count();
     }
 
+    /** 在下一個 tick（剛寫入的位置生效的時候）加上標記。 */
+    void mark(Marker marker) {
+        int tick = this.totalTicks + 1;
+        Integer last = this.markers.isEmpty() ? null : this.markers.lastKey();
+        if (last != null && tick - last <= MARKER_MERGE_TICKS) {
+            this.markers.remove(last);
+        } else if (this.markers.size() >= MAX_MARKERS) {
+            return;
+        }
+        this.markers.put(tick, marker);
+    }
+
     /** 存一份區塊封包並回傳編號；相同內容只存一次。 */
     public int storeChunk(byte[] encoded) throws IOException {
         this.digest.reset();
@@ -303,6 +327,25 @@ public final class FlashbackWriter {
             chunks.add(e.getKey(), c);
         }
         meta.add("chunks", chunks);
+        if (!this.markers.isEmpty()) {
+            JsonObject list = new JsonObject();
+            for (Map.Entry<Integer, Marker> e : this.markers.entrySet()) {
+                Marker m = e.getValue();
+                JsonArray at = new JsonArray();
+                at.add(m.x());
+                at.add(m.y());
+                at.add(m.z());
+                JsonObject position = new JsonObject();
+                position.add("position", at);
+                position.addProperty("dimension", m.dimension());
+                JsonObject o = new JsonObject();
+                o.addProperty("colour", MARKER_COLOUR);
+                o.add("position", position);
+                o.addProperty("description", m.text());
+                list.add(String.valueOf(e.getKey()), o);
+            }
+            meta.add("markers", list);
+        }
         return GSON.toJson(meta);
     }
 

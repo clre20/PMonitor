@@ -490,6 +490,11 @@ public final class Nms {
         return this.resourceKeyId.call(this.levelDimension.call(level)).toString();
     }
 
+    /** Flashback 標記用的維度名稱，例如 ResourceKey[minecraft:dimension / minecraft:overworld]。 */
+    public String dimensionKey(Object level) {
+        return this.levelDimension.call(level).toString();
+    }
+
     public String resourceKeyId(Object resourceKey) {
         return this.resourceKeyId.call(resourceKey).toString();
     }

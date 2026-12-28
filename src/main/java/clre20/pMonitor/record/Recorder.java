@@ -53,6 +53,8 @@ public final class Recorder {
     private static final long MAX_TOTAL_BACKLOG = Math.max(64L * 1024 * 1024, Math.min(256L * 1024 * 1024, Runtime.getRuntime().maxMemory() / 32));
     private static final AtomicLong TOTAL_BACKLOG = new AtomicLong();
     private static final int TAB_LIST_TICKS = 20;
+    /** 一個 tick 內移動超過這個距離（格）就是傳送，在時間軸加上標記。 */
+    private static final double TELEPORT_DISTANCE = 64;
     /** 補產生區塊時，全部錄製合計每 50 毫秒最多用這麼多時間（毫秒）。 */
     private static final long CHUNK_BUDGET_NANOS = Math.max(1L, Long.getLong("pmonitor.chunkBudgetMs", 2L)) * 1_000_000L;
     /** 補產生區塊最多等這麼多 tick，之後略過剩下的。 */
@@ -137,6 +139,9 @@ public final class Recorder {
     private boolean resetLocal;
     private Object lastLevel;
     private String lastDimension;
+    /** 上一次記錄時所在的位置與維度，用來判斷傳送。 */
+    private final double[] lastPlace = new double[3];
+    private String lastPlaceDimension;
 
     public Recorder(Logger logger, Player player, ClientState state, RecordingFile file, WriterPool pool, int compressionLevel) throws IOException {
         this.logger = logger;
@@ -768,6 +773,31 @@ public final class Recorder {
             SnapshotBuilder.end(this.block, length);
         }
         this.state.clearMoved();
+        if (self) {
+            markTeleport(player, level);
+        }
+    }
+
+    /**
+     * 傳送或換世界時在時間軸加上標記：Flashback 的自由鏡頭不會跟著同世界的傳送，點標記就能跳到玩家的新位置。
+     */
+    private void markTeleport(Player player, Object level) {
+        double dx = this.lastSelf[0] - this.lastPlace[0];
+        double dy = this.lastSelf[1] - this.lastPlace[1];
+        double dz = this.lastSelf[2] - this.lastPlace[2];
+        String before = this.lastPlaceDimension;
+        this.lastPlaceDimension = this.lastDimension;
+        System.arraycopy(this.lastSelf, 0, this.lastPlace, 0, 3);
+        if (before == null || before.equals(this.lastDimension) && dx * dx + dy * dy + dz * dz < TELEPORT_DISTANCE * TELEPORT_DISTANCE) {
+            return;
+        }
+        String world = before.equals(this.lastDimension) ? null : player.getWorld().getName();
+        String text = clre20.pMonitor.config.ConsoleText.text(world == null ? "marker.teleport" : "marker.world", "world", world,
+            "x", (int) Math.floor(this.lastPlace[0]), "y", (int) Math.floor(this.lastPlace[1]), "z", (int) Math.floor(this.lastPlace[2]));
+        FlashbackWriter.Marker marker = new FlashbackWriter.Marker((float) this.lastPlace[0],
+            (float) (this.lastPlace[1] + player.getEyeHeight()), (float) this.lastPlace[2], this.nms.dimensionKey(level), text);
+        flushBlock();
+        submit(() -> this.writer.mark(marker), 0);
     }
 
     private boolean selfMoved(Object sp) {

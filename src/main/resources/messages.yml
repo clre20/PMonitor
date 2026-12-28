@@ -88,6 +88,10 @@ status:
   interrupted: "&6中斷"
 replay-name: "{player} {time}"
 replay-name-part: "{player} {time}（第{part}段）"
+# Flashback 時間軸上的傳送標記
+marker:
+  teleport: "傳送到 {x}, {y}, {z}"
+  world: "換到 {world}（{x}, {y}, {z}）"
 list-header: "&b===== 錄製檔（{count}）====="
 list-header-player: "&b===== {player} 的錄製檔（{count}）====="
 list-line: " &f{file} &7{duration} &8{size} {status}"

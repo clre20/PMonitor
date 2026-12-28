@@ -12,6 +12,7 @@ PMonitor 在伺服器端錄下指定玩家收到的所有畫面資料，存成 [
 - 玩家動作、手持物品與裝備、挖掘裂痕、方塊變化、聊天、生物、盔甲座與名牌、天氣與時間、標題、王者血條、計分板、Tab 列表、藥水效果、地圖畫
 - 死亡重生、切換維度、跨世界傳送（支援 Multiverse 等多世界插件）都不會中斷
 - 每 5 分鐘自動建立快照，Flashback 可以快速跳到任何時間點
+- 玩家傳送或換世界時，時間軸會自動加上標記，點一下就跳到玩家的新位置
 
 **隨時開始錄製**
 - 玩家已經在線上也能立即開始，不需要重新進服
@@ -134,7 +135,7 @@ PMonitor 在伺服器端錄下指定玩家收到的所有畫面資料，存成 [
 - 被錄玩家自己的腳步聲、吃東西等音效不會出現在回放中（伺服器不會送給本人）
 - 伺服器 TPS 低於 20 時，回放長度會比實際時間短
 - 基岩版玩家在回放中顯示預設皮膚
-- Flashback 的自由鏡頭只會在換維度時自動移到玩家身上；要讓鏡頭跟著玩家穿過同世界的傳送（例如 RTP），請在 Flashback 的玩家列表按「觀戰（Spectate）」
+- Flashback 的自由鏡頭不會跟著同世界的傳送（例如 RTP、回家），看起來像玩家消失了，其實內容都有錄到。要全程跟著玩家，請在上方選單「玩家列表」按「旁觀」；只想過去看，點時間軸上的紫色傳送標記。玩家列表找不到基岩版玩家時，勾選「包含 NPC」
 
 ---
 
@@ -153,6 +154,7 @@ Great for investigating cheaters, reconstructing disputes, and capturing events 
 - Player movement, held items and armor, block-breaking progress, block changes, chat, mobs, armor stands and name tags, weather and time, titles, boss bars, scoreboards, tab list, potion effects, maps
 - Survives death and respawn, dimension changes and cross-world teleports (works with Multiverse and similar plugins)
 - A snapshot every 5 minutes lets Flashback jump to any point quickly
+- Teleports and world changes are marked on the timeline; click a marker to jump to the player's new position
 
 **Start any time**
 - Start recording a player who is already online, no rejoin needed
@@ -275,4 +277,4 @@ Main command `/pmonitor`, alias `/cpm`. All permissions default to OP only.
 - The recorded player's own footsteps and eating sounds are not in the replay (the server never sends them to that player)
 - If the server runs below 20 TPS, the replay is shorter than real time
 - Bedrock players appear with the default skin in replays
-- Flashback's free camera only jumps to the player on dimension changes; to keep the camera on the player through same-world teleports (e.g. RTP), press "Spectate" in Flashback's player list
+- Flashback's free camera does not follow same-world teleports (e.g. RTP, /home), so the player seems to vanish although everything is recorded. To stay with the player, press "Spectate" in Flashback's "Player List"; to just go there, click the purple teleport marker on the timeline. If a Bedrock player is missing from the list, tick "Include NPCs"
