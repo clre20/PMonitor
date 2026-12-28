@@ -254,6 +254,19 @@ public final class RecordingManager {
         return true;
     }
 
+    /** 停止全部錄製與等待中的玩家，回傳人數。 */
+    public int stopAll(Recorder.StopReason reason) {
+        java.util.Set<UUID> all = new java.util.LinkedHashSet<>(this.pending.keySet());
+        all.addAll(this.active.keySet());
+        int count = 0;
+        for (UUID uuid : all) {
+            if (stop(uuid, reason, null)) {
+                count++;
+            }
+        }
+        return count;
+    }
+
     /** 存檔完成後加入清單並重新計算容量。 */
     private void track(Recorder r, CompletableFuture<RecordingFile> future, Consumer<RecordingFile> onSaved) {
         synchronized (this.saving) {

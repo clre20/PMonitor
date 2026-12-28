@@ -164,6 +164,14 @@ public final class PMonitorCommand implements TabExecutor {
             msg().send(sender, "usage", "usage", msg().raw("help.stop", "label", label));
             return;
         }
+        if (args[1].equalsIgnoreCase("all")) {
+            int count = this.plugin.recordings().stopAll(Recorder.StopReason.MANUAL);
+            msg().send(sender, count == 0 ? "record-none" : "record-stopped-all", "count", count);
+            if (this.plugin.config().autoRecordAll) {
+                msg().send(sender, "auto-all-still-on", "label", label);
+            }
+            return;
+        }
         Known known = findKnown(args[1]);
         if (known == null) {
             msg().send(sender, "unknown-player", "player", args[1]);
@@ -419,7 +427,7 @@ public final class PMonitorCommand implements TabExecutor {
                             names.add(e.name);
                         }
                     }
-                    if (sub.equals("auto")) {
+                    if (sub.equals("auto") || sub.equals("stop")) {
                         out.add("all");
                     }
                     out.addAll(names);

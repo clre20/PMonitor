@@ -65,7 +65,7 @@ PMonitor 在伺服器端錄下指定玩家收到的所有畫面資料，存成 [
 | `/cpm help` | 指令說明 | `pmonitor.help` |
 | `/cpm version` | 版本與檢查更新 | `pmonitor.version` |
 | `/cpm start <玩家>` | 開始錄製；玩家離線時改為下次進服錄製 | `pmonitor.start` |
-| `/cpm stop <玩家>` | 停止錄製並存檔；沒在錄時取消待命或關閉自動錄製 | `pmonitor.stop` |
+| `/cpm stop <玩家\|all>` | 停止錄製並存檔；沒在錄時取消待命或關閉自動錄製；`all` = 停止目前全部錄製 | `pmonitor.stop` |
 | `/cpm auto <玩家\|all> [on\|off]` | 切換每次進服自動錄製；`all` = 所有玩家 | `pmonitor.auto` |
 | `/cpm perf` | 錄製花費的效能 | `pmonitor.status` |
 | `/cpm status` | 錄製中與待命的玩家、目前容量 | `pmonitor.status` |
@@ -207,7 +207,7 @@ Main command `/pmonitor`, alias `/cpm`. All permissions default to OP only.
 | `/cpm help` | Command list | `pmonitor.help` |
 | `/cpm version` | Version and update check | `pmonitor.version` |
 | `/cpm start <player>` | Start recording; for offline players, record on next join | `pmonitor.start` |
-| `/cpm stop <player>` | Stop and save; if not recording, cancel the pending or auto recording | `pmonitor.stop` |
+| `/cpm stop <player\|all>` | Stop and save; if not recording, cancel the pending or auto recording; `all` = stop every current recording | `pmonitor.stop` |
 | `/cpm auto <player\|all> [on\|off]` | Toggle auto-record on every join; `all` = every player | `pmonitor.auto` |
 | `/cpm perf` | Performance cost of recording | `pmonitor.status` |
 | `/cpm status` | Players being recorded or pending, current storage usage | `pmonitor.status` |
